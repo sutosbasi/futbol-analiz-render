@@ -5,12 +5,13 @@ import traceback
 import threading
 import urllib.request
 from typing import Dict, Any, List
+from urllib.parse import quote
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.1.1")
+app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.1.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -469,12 +470,15 @@ def index():
     return INDEX_HTML
 
 
-@app.post("/analiz", response_class=HTMLResponse)
-async def analiz_post(request: Request):
-    form = await request.form()
-    lig = str(form.get("lig", "")).strip()
-    ev = str(form.get("ev", "")).strip()
-    dep = str(form.get("dep", "")).strip()
+@app.get("/analiz", response_class=HTMLResponse)
+def analiz_get(
+    lig: str = Query(""),
+    ev: str = Query(""),
+    dep: str = Query(""),
+):
+    lig = lig.strip()
+    ev = ev.strip()
+    dep = dep.strip()
     if not lig or not ev or not dep:
         return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", '<div class="error">Lütfen lig ve iki takım seçin.</div>'), status_code=400)
     if ev == dep:
@@ -485,12 +489,21 @@ async def analiz_post(request: Request):
     except HTTPException as http_exc:
         return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", f'<div class="error">{http_exc.detail}</div>'), status_code=http_exc.status_code)
     except Exception as exc:
-        tb = traceback.format_exc()
-        print(tb)
+        traceback.print_exc()
         return HTMLResponse(
             INDEX_HTML.replace("<!--ERROR-->", f'<div class="error">Analiz sırasında hata oluştu: {str(exc)}</div>'),
             status_code=500,
         )
+
+
+@app.post("/analiz")
+def analiz_post_redirect(
+    lig: str = Query(""),
+    ev: str = Query(""),
+    dep: str = Query(""),
+):
+    target = f"/analiz?lig={quote(lig)}&ev={quote(ev)}&dep={quote(dep)}"
+    return RedirectResponse(url=target, status_code=303)
 
 
 def render_sonuc_html(s: Dict[str, Any]) -> str:
@@ -760,7 +773,7 @@ INDEX_HTML = """<!DOCTYPE html>
         <h1>⚽ <span>Futbol</span> Analiz</h1>
         <p class="subtitle">Lig ve takımları seç, detaylı analiz yap</p>
 
-        <form method="POST" action="/analiz" id="analizForm">
+        <form method="GET" action="/analiz" id="analizForm">
             <div class="form-group">
                 <label>🏆 Lig</label>
                 <select name="lig" id="ligSec" required>
@@ -839,4 +852,3 @@ INDEX_HTML = """<!DOCTYPE html>
     </script>
 </body>
 </html>
-"""
