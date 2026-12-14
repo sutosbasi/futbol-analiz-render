@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.1.2")
+app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -202,7 +202,7 @@ def _venue_summary(m_cur: pd.DataFrame, team: str, venue: str) -> Dict[str, Any]
             "beraberlik": 0, "beraberlik_yuzde": 0.0,
             "maglubiyet": 0, "maglubiyet_yuzde": 0.0,
             "atilan_gol": 0, "yenen_gol": 0,
-            "gol_pm": 0.0, "yenen_gol_pm": 0.0, "son5": [],
+            "gol_pm": 0.0, "yenen_gol_pm": 0.0, "maclar": [],
         }
 
     ev_gol_s = _clean_numeric(sub["Ev_Gol"]) if "Ev_Gol" in sub.columns else pd.Series(0.0, index=sub.index)
@@ -220,14 +220,14 @@ def _venue_summary(m_cur: pd.DataFrame, team: str, venue: str) -> Dict[str, Any]
     gf_sum = float(gf.sum())
     ga_sum = float(ga.sum())
 
-    son5: List[Dict[str, Any]] = []
-    recent = sub.tail(5).iloc[::-1]
-    for _, r in recent.iterrows():
+    maclar_list: List[Dict[str, Any]] = []
+    ordered = sub.iloc[::-1]
+    for _, r in ordered.iterrows():
         hg = _safe_int(r.get("Ev_Gol", 0))
         ag = _safe_int(r.get("Dep_Gol", 0))
         my_g = hg if venue == "home" else ag
         opp_g = ag if venue == "home" else hg
-        son5.append({
+        maclar_list.append({
             "tarih": str(r.get("Tarih", "")),
             "rakip": str(r.get(opponent_col, "")),
             "skor": f"{hg}-{ag}",
@@ -247,7 +247,7 @@ def _venue_summary(m_cur: pd.DataFrame, team: str, venue: str) -> Dict[str, Any]
         "yenen_gol": int(round(ga_sum)),
         "gol_pm": round(gf_sum / total, 2),
         "yenen_gol_pm": round(ga_sum / total, 2),
-        "son5": son5,
+        "maclar": maclar_list,
     }
 
 
@@ -349,7 +349,7 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
         h2h_df = m_lig[
             ((m_lig["Ev_Sahibi"] == ev) & (m_lig["Deplasman"] == dep))
             | ((m_lig["Ev_Sahibi"] == dep) & (m_lig["Deplasman"] == ev))
-        ].tail(10).iloc[::-1]
+        ].iloc[::-1]
 
         for _, r in h2h_df.iterrows():
             h_team = str(r.get("Ev_Sahibi", ""))
@@ -506,6 +506,38 @@ def analiz_post_redirect(
     return RedirectResponse(url=target, status_code=303)
 
 
+def _comparison_row(label: str, ev_val: float, dep_val: float, fmt: str = "num", suffix: str = "") -> str:
+    total = abs(ev_val) + abs(dep_val)
+    ev_pct = round((abs(ev_val) / total) * 100, 1) if total > 0 else 50.0
+    dep_pct = round(100.0 - ev_pct, 1) if total > 0 else 50.0
+
+    if fmt == "int":
+        ev_str = f"{int(round(ev_val))}{suffix}"
+        dep_str = f"{int(round(dep_val))}{suffix}"
+    elif fmt == "pct1":
+        ev_str = f"%{ev_val:.1f}"
+        dep_str = f"%{dep_val:.1f}"
+    else:
+        ev_str = f"{ev_val:.2f}{suffix}"
+        dep_str = f"{dep_val:.2f}{suffix}"
+
+    ev_lead = " lead" if ev_val > dep_val else ""
+    dep_lead = " lead" if dep_val > ev_val else ""
+
+    return f"""
+    <div class="cmp-row">
+        <div class="cmp-top">
+            <span class="cmp-val ev{ev_lead}">{ev_str}</span>
+            <span class="cmp-lbl">{label}</span>
+            <span class="cmp-val dep{dep_lead}">{dep_str}</span>
+        </div>
+        <div class="cmp-bar">
+            <div class="cmp-fill-ev" style="width:{ev_pct}%"></div>
+            <div class="cmp-fill-dep" style="width:{dep_pct}%"></div>
+        </div>
+    </div>"""
+
+
 def render_sonuc_html(s: Dict[str, Any]) -> str:
     ev = s["ev"]
     dep = s["dep"]
@@ -524,13 +556,48 @@ def render_sonuc_html(s: Dict[str, Any]) -> str:
         cls = "ber" if "Beraberlik" in m["sonuc"] else ("kazan" if ev in m["sonuc"] else "kayip")
         h2h_rows += f"<tr><td>{m['tarih']}</td><td>{m['ev']}</td><td><b>{m['ev_gol']}-{m['dep_gol']}</b></td><td>{m['dep']}</td><td class='{cls}'>{m['sonuc']}</td></tr>"
 
-    hs_son5_html = "".join([
-        f"<li><span>{m['tarih']} — {m['rakip']}</span><b class='{'kazan' if m['kazandi'] else ('ber' if m['berabere'] else 'kayip')}'>{m['skor']}</b></li>"
-        for m in hs["son5"]
+    ev_all_html = "".join([
+        f"<div class='match-chip {'win' if m['kazandi'] else ('draw' if m['berabere'] else 'loss')}'>"
+        f"<span class='m-opp'>{m['rakip']}</span>"
+        f"<span class='m-score'>{m['skor']}</span>"
+        f"<span class='m-date'>{m['tarih']}</span>"
+        f"</div>"
+        for m in hs["maclar"]
     ])
-    as_son5_html = "".join([
-        f"<li><span>{m['tarih']} — {m['rakip']}</span><b class='{'kazan' if m['kazandi'] else ('ber' if m['berabere'] else 'kayip')}'>{m['skor']}</b></li>"
-        for m in as_["son5"]
+
+    dep_all_html = "".join([
+        f"<div class='match-chip {'win' if m['kazandi'] else ('draw' if m['berabere'] else 'loss')}'>"
+        f"<span class='m-opp'>{m['rakip']}</span>"
+        f"<span class='m-score'>{m['skor']}</span>"
+        f"<span class='m-date'>{m['tarih']}</span>"
+        f"</div>"
+        for m in as_["maclar"]
+    ])
+
+    sezon_rows_html = "".join([
+        _comparison_row("Maç (MP)", _safe_float(c1.get("MP", 0)), _safe_float(c2.get("MP", 0)), "int"),
+        _comparison_row("Atılan Gol", _safe_float(c1.get("Gls", 0)), _safe_float(c2.get("Gls", 0)), "int"),
+        _comparison_row("Asist", _safe_float(c1.get("Ast", 0)), _safe_float(c2.get("Ast", 0)), "int"),
+        _comparison_row("Yenilen Gol", _safe_float(c1.get("Keeper_GA", 0)), _safe_float(c2.get("Keeper_GA", 0)), "int"),
+        _comparison_row("Maç Başı Gol", _safe_float(c1.get("Gls_pm", 0)), _safe_float(c2.get("Gls_pm", 0)), "num"),
+        _comparison_row("Toplam Şut", _safe_float(c1.get("Sh", 0)), _safe_float(c2.get("Sh", 0)), "int"),
+        _comparison_row("İsabetli Şut", _safe_float(c1.get("SoT", 0)), _safe_float(c2.get("SoT", 0)), "int"),
+        _comparison_row("Şut İsabet %", _safe_float(c1.get("SoT_pct", 0)), _safe_float(c2.get("SoT_pct", 0)), "pct1"),
+        _comparison_row("Gol / Şut %", _safe_float(c1.get("G_per_Sh", 0)), _safe_float(c2.get("G_per_Sh", 0)), "pct1"),
+        _comparison_row("Topa Sahip Olma", _safe_float(c1.get("Poss", 0)), _safe_float(c2.get("Poss", 0)), "pct1"),
+        _comparison_row("Sarı Kart", _safe_float(c1.get("CrdY", 0)), _safe_float(c2.get("CrdY", 0)), "int"),
+        _comparison_row("Kırmızı Kart", _safe_float(c1.get("CrdR", 0)), _safe_float(c2.get("CrdR", 0)), "int"),
+    ])
+
+    genel_rows_html = "".join([
+        _comparison_row("Toplam Maç", _safe_float(h1.get("Toplam_MP", 0)), _safe_float(h2.get("Toplam_MP", 0)), "int"),
+        _comparison_row("Toplam Gol", _safe_float(h1.get("Toplam_Gls", 0)), _safe_float(h2.get("Toplam_Gls", 0)), "int"),
+        _comparison_row("Toplam Yenilen", _safe_float(h1.get("Toplam_GA", 0)), _safe_float(h2.get("Toplam_GA", 0)), "int"),
+        _comparison_row("Toplam Şut", _safe_float(h1.get("Toplam_Sh", 0)), _safe_float(h2.get("Toplam_Sh", 0)), "int"),
+        _comparison_row("Toplam İsabet", _safe_float(h1.get("Toplam_SoT", 0)), _safe_float(h2.get("Toplam_SoT", 0)), "int"),
+        _comparison_row("Maç Başı Gol", _safe_float(h1.get("Gls_pm", 0)), _safe_float(h2.get("Gls_pm", 0)), "num"),
+        _comparison_row("Şut İsabet %", _safe_float(h1.get("SoT_pct", 0)), _safe_float(h2.get("SoT_pct", 0)), "pct1"),
+        _comparison_row("Ort. Topa Sahip Olma", _safe_float(h1.get("Ort_Poss", 0)), _safe_float(h2.get("Ort_Poss", 0)), "pct1"),
     ])
 
     return f"""<!DOCTYPE html>
@@ -540,164 +607,407 @@ def render_sonuc_html(s: Dict[str, Any]) -> str:
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>⚽ {ev} vs {dep} - Analiz</title>
     <style>
+        :root {{
+            --bg-1: #0b1120;
+            --bg-2: #111827;
+            --card: rgba(30, 41, 59, 0.78);
+            --card-strong: rgba(15, 23, 42, 0.72);
+            --border: rgba(148, 163, 184, 0.16);
+            --text: #f8fafc;
+            --muted: #94a3b8;
+            --ev: #34d399;
+            --dep: #38bdf8;
+            --draw: #fbbf24;
+            --loss: #f87171;
+        }}
         * {{ box-sizing: border-box; }}
         body {{
-            font-family: 'Segoe UI', sans-serif;
-            background: linear-gradient(135deg, #1a1a2e, #16213e, #0f3460);
-            color: #fff; min-height: 100vh; margin: 0; padding: 20px;
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+            background: radial-gradient(circle at top, #1e293b 0%, var(--bg-1) 55%, #060a14 100%);
+            color: var(--text);
+            min-height: 100vh;
+            margin: 0;
+            padding: 18px 14px 36px;
+            line-height: 1.45;
+            font-size: 15px;
         }}
-        .wrap {{ max-width: 900px; margin: 0 auto; }}
-        .back {{ display: inline-block; color: #4CAF50; text-decoration: none; margin-bottom: 15px; font-weight: bold; }}
-        .back:hover {{ text-decoration: underline; }}
+        .wrap {{ max-width: 920px; margin: 0 auto; }}
+        .top-bar {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 14px;
+            gap: 10px;
+            flex-wrap: wrap;
+        }}
+        .back {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            color: var(--ev);
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 0.95rem;
+            padding: 8px 12px;
+            border-radius: 10px;
+            background: rgba(52, 211, 153, 0.08);
+            border: 1px solid rgba(52, 211, 153, 0.22);
+        }}
+        .badge {{
+            font-size: 0.82rem;
+            color: var(--muted);
+            background: var(--card-strong);
+            border: 1px solid var(--border);
+            padding: 7px 12px;
+            border-radius: 999px;
+        }}
         .header {{
-            background: rgba(255,255,255,0.1); border-radius: 15px;
-            padding: 20px; margin-bottom: 20px; text-align: center;
+            background: linear-gradient(135deg, rgba(52, 211, 153, 0.12), rgba(56, 189, 248, 0.10));
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 22px 18px;
+            margin-bottom: 18px;
+            text-align: center;
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
         }}
-        .header h1 {{ margin: 0 0 8px 0; font-size: 1.6em; }}
-        .header .lig {{ color: #aaa; font-size: 0.9em; }}
-        .vs {{ color: #4CAF50; margin: 0 8px; }}
+        .header h1 {{
+            margin: 0 0 8px 0;
+            font-size: 1.55rem;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+        }}
+        .team-ev {{ color: var(--ev); }}
+        .team-dep {{ color: var(--dep); }}
+        .vs {{
+            color: var(--muted);
+            font-size: 0.85em;
+            margin: 0 10px;
+            font-weight: 600;
+        }}
+        .header .lig {{ color: var(--muted); font-size: 0.88rem; }}
         .card {{
-            background: rgba(255,255,255,0.08); border-radius: 15px;
-            padding: 18px; margin-bottom: 18px;
-            border-left: 4px solid #4CAF50;
+            background: var(--card);
+            backdrop-filter: blur(10px);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 18px;
+            margin-bottom: 18px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
         }}
         .card h2 {{
-            margin: 0 0 14px 0; font-size: 1.1em;
-            color: #4CAF50; border-bottom: 1px solid rgba(255,255,255,0.1);
-            padding-bottom: 8px;
+            margin: 0 0 14px 0;
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: var(--text);
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
         }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 0.9em; }}
-        th, td {{ padding: 8px 6px; text-align: center; }}
-        th {{ color: #aaa; font-weight: normal; font-size: 0.85em; }}
-        td {{ border-top: 1px solid rgba(255,255,255,0.06); }}
-        .team {{ color: #4CAF50; font-weight: bold; }}
-        .kazan {{ color: #4CAF50; }}
-        .kayip {{ color: #ff6b6b; }}
-        .ber {{ color: #ffb74d; }}
-        .grid3 {{ display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 10px; }}
+        .card-sub {{ font-size: 0.78rem; color: var(--muted); font-weight: 500; }}
+        .legend-strip {{
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.82rem;
+            font-weight: 600;
+            margin-bottom: 12px;
+            gap: 10px;
+        }}
+        .legend-ev {{ color: var(--ev); }}
+        .legend-dep {{ color: var(--dep); text-align: right; }}
+        .cmp-row {{
+            padding: 9px 0;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+        }}
+        .cmp-row:last-child {{ border-bottom: none; padding-bottom: 2px; }}
+        .cmp-top {{
+            display: grid;
+            grid-template-columns: 76px 1fr 76px;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 6px;
+            font-size: 0.9rem;
+        }}
+        .cmp-lbl {{
+            text-align: center;
+            color: var(--muted);
+            font-size: 0.84rem;
+            font-weight: 500;
+        }}
+        .cmp-val {{ font-weight: 600; font-variant-numeric: tabular-nums; }}
+        .cmp-val.ev {{ color: var(--ev); text-align: left; }}
+        .cmp-val.dep {{ color: var(--dep); text-align: right; }}
+        .cmp-val.lead {{ font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }}
+        .cmp-bar {{
+            display: flex;
+            height: 7px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: rgba(15, 23, 42, 0.8);
+            gap: 2px;
+        }}
+        .cmp-fill-ev {{ background: var(--ev); height: 100%; border-radius: 999px 0 0 999px; }}
+        .cmp-fill-dep {{ background: var(--dep); height: 100%; border-radius: 0 999px 999px 0; }}
+        .grid3 {{
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            margin-top: 10px;
+        }}
         .stat-box {{
-            background: rgba(0,0,0,0.2); border-radius: 10px;
-            padding: 12px 8px; text-align: center;
+            background: var(--card-strong);
+            border: 1px solid rgba(148, 163, 184, 0.12);
+            border-radius: 12px;
+            padding: 12px 10px;
+            text-align: center;
         }}
-        .stat-box .val {{ font-size: 1.35em; font-weight: bold; color: #4CAF50; }}
-        .stat-box .lbl {{ font-size: 0.75em; color: #aaa; margin-top: 4px; }}
-        .tahmin-buyuk {{
-            background: linear-gradient(135deg, #4CAF50, #2E7D32);
-            color: #fff; padding: 16px; border-radius: 12px;
-            text-align: center; margin: 12px 0;
+        .stat-box .val {{
+            font-size: 1.25rem;
+            font-weight: 700;
+            color: var(--ev);
+            font-variant-numeric: tabular-nums;
         }}
-        .tahmin-buyuk .sonuc {{ font-size: 1.3em; font-weight: bold; }}
-        .tahmin-buyuk .guven {{ font-size: 0.9em; margin-top: 4px; }}
-        .bar-row {{ display: flex; align-items: center; margin: 6px 0; }}
-        .bar-row .lbl {{ width: 100px; font-size: 0.85em; }}
-        .bar-row .bar {{ flex: 1; height: 8px; background: rgba(255,255,255,0.1); border-radius: 4px; overflow: hidden; margin: 0 8px; }}
-        .bar-row .bar span {{ display: block; height: 100%; background: #4CAF50; }}
-        .bar-row .pct {{ width: 52px; text-align: right; font-size: 0.85em; }}
-        .mac-list {{ font-size: 0.85em; padding-left: 0; }}
-        .mac-list li {{ list-style: none; padding: 6px 0; border-top: 1px solid rgba(255,255,255,0.06); display: flex; justify-content: space-between; }}
-        .footer {{ text-align: center; color: #666; font-size: 0.75em; margin-top: 25px; }}
-        @media (max-width: 600px) {{
-            body {{ padding: 12px; }}
-            .header h1 {{ font-size: 1.2em; }}
-            th, td {{ padding: 6px 3px; font-size: 0.8em; }}
-            .card {{ padding: 14px; }}
-            .grid3 {{ grid-template-columns: 1fr 1fr; }}
+        .stat-box.dep-box .val {{ color: var(--dep); }}
+        .stat-box .lbl {{ font-size: 0.78rem; color: var(--muted); margin-top: 4px; }}
+        .tahmin-banner {{
+            background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(5, 150, 105, 0.16));
+            border: 1px solid rgba(52, 211, 153, 0.35);
+            color: #ecfdf5;
+            padding: 15px;
+            border-radius: 14px;
+            text-align: center;
+            margin: 14px 0;
+        }}
+        .tahmin-banner .sonuc {{ font-size: 1.2rem; font-weight: 700; }}
+        .tahmin-banner .guven {{ font-size: 0.88rem; color: #a7f3d0; margin-top: 3px; }}
+        .prob-block {{ margin: 10px 0 4px; }}
+        .bar-row {{
+            display: grid;
+            grid-template-columns: 110px 1fr 56px;
+            align-items: center;
+            gap: 10px;
+            margin: 8px 0;
+            font-size: 0.88rem;
+        }}
+        .bar-row .lbl {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e2e8f0; }}
+        .bar-row .bar {{
+            height: 9px;
+            background: rgba(15, 23, 42, 0.85);
+            border-radius: 999px;
+            overflow: hidden;
+        }}
+        .bar-row .bar span {{ display: block; height: 100%; background: var(--ev); border-radius: 999px; }}
+        .bar-row .pct {{ text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }}
+        .venue-grid {{
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 14px;
+            margin-top: 10px;
+        }}
+        .venue-col {{
+            background: var(--card-strong);
+            border: 1px solid rgba(148, 163, 184, 0.14);
+            border-radius: 14px;
+            padding: 14px;
+        }}
+        .venue-title {{
+            font-weight: 700;
+            font-size: 0.96rem;
+            padding-bottom: 8px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+        }}
+        .venue-title.ev {{ color: var(--ev); }}
+        .venue-title.dep {{ color: var(--dep); }}
+        .venue-mini {{
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+            margin-bottom: 10px;
+            text-align: center;
+        }}
+        .venue-mini div {{
+            background: rgba(30, 41, 59, 0.65);
+            border-radius: 8px;
+            padding: 7px 4px;
+            font-size: 0.78rem;
+        }}
+        .venue-mini strong {{ display: block; font-size: 0.98rem; color: var(--text); }}
+        .venue-avg {{
+            font-size: 0.8rem;
+            color: var(--muted);
+            margin-bottom: 10px;
+            display: flex;
+            justify-content: space-between;
+        }}
+        .matches-stack {{
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 360px;
+            overflow-y: auto;
+            padding-right: 2px;
+        }}
+        .match-chip {{
+            display: flex;
+            flex-direction: column;
+            background: rgba(15, 23, 42, 0.82);
+            border-left: 3px solid var(--muted);
+            border-radius: 9px;
+            padding: 8px 10px;
+        }}
+        .match-chip.win {{ border-left-color: var(--ev); }}
+        .match-chip.draw {{ border-left-color: var(--draw); }}
+        .match-chip.loss {{ border-left-color: var(--loss); }}
+        .match-chip .m-opp {{ font-size: 0.86rem; font-weight: 600; color: #e2e8f0; }}
+        .match-chip .m-score {{ font-size: 1.02rem; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }}
+        .match-chip.win .m-score {{ color: var(--ev); }}
+        .match-chip.draw .m-score {{ color: var(--draw); }}
+        .match-chip.loss .m-score {{ color: var(--loss); }}
+        .match-chip .m-date {{ font-size: 0.73rem; color: var(--muted); margin-top: 2px; }}
+        .meta-line {{
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.82rem;
+            color: var(--muted);
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid rgba(148, 163, 184, 0.12);
+            flex-wrap: wrap;
+            gap: 8px;
+        }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+        th, td {{ padding: 8px 6px; text-align: center; }}
+        th {{ color: var(--muted); font-weight: 600; font-size: 0.8rem; }}
+        td {{ border-top: 1px solid rgba(148, 163, 184, 0.08); }}
+        .kazan {{ color: var(--ev); font-weight: 600; }}
+        .kayip {{ color: var(--loss); font-weight: 600; }}
+        .ber {{ color: var(--draw); font-weight: 600; }}
+        .footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-top: 22px; }}
+        @media (max-width: 720px) {{
+            body {{ font-size: 14px; padding: 12px 10px 28px; }}
+            .header h1 {{ font-size: 1.25rem; }}
+            .venue-grid {{ grid-template-columns: 1fr 1fr; gap: 8px; }}
+            .venue-col {{ padding: 10px; }}
+            .cmp-top {{ grid-template-columns: 64px 1fr 64px; font-size: 0.84rem; }}
+            .grid3 {{ grid-template-columns: repeat(3, 1fr); gap: 7px; }}
+            .stat-box {{ padding: 10px 6px; }}
+            .stat-box .val {{ font-size: 1.08rem; }}
+            th, td {{ padding: 6px 3px; font-size: 0.78rem; }}
         }}
     </style>
 </head>
 <body>
 <div class="wrap">
-    <a class="back" href="/">← Yeni Analiz</a>
+    <div class="top-bar">
+        <a class="back" href="/">← Yeni Analiz</a>
+        <span class="badge">{s['lig']} · {s['son_sezon']}</span>
+    </div>
 
     <div class="header">
         <h1>
-            <span class="team">{ev}</span>
+            <span class="team-ev">{ev}</span>
             <span class="vs">vs</span>
-            <span class="team">{dep}</span>
+            <span class="team-dep">{dep}</span>
         </h1>
-        <div class="lig">{s['lig']} · {s['son_sezon']} · {s['veri_kaynagi']}</div>
+        <div class="lig">Sezon bazlı form, karşılaştırma barları ve ikili rekabet özeti</div>
     </div>
 
     <div class="card">
-        <h2>⚡ Güç Puanları &amp; Tahmin Özeti ({s['son_sezon']})</h2>
+        <h2>⚡ Güç Puanları &amp; Tahmin Özeti <span class="card-sub">{s['son_sezon']}</span></h2>
         <div class="grid3">
-            <div class="stat-box"><div class="val">{gp['ev']}</div><div class="lbl">{ev} Güç Puanı</div></div>
-            <div class="stat-box"><div class="val">{th['bek_gol']}</div><div class="lbl">Beklenen Gol (xG)</div></div>
-            <div class="stat-box"><div class="val">{gp['dep']}</div><div class="lbl">{dep} Güç Puanı</div></div>
+            <div class="stat-box"><div class="val">{gp['ev']}</div><div class="lbl">{ev} Gücü</div></div>
+            <div class="stat-box"><div class="val">{th['bek_gol']}</div><div class="lbl">Toplam xG</div></div>
+            <div class="stat-box dep-box"><div class="val">{gp['dep']}</div><div class="lbl">{dep} Gücü</div></div>
         </div>
-        <div class="tahmin-buyuk">
+        <div class="tahmin-banner">
             <div class="sonuc">{th['sonuc']}</div>
-            <div class="guven">Güven: %{th['guven']}</div>
+            <div class="guven">Model Güveni: %{th['guven']}</div>
         </div>
-        <div class="bar-row"><div class="lbl">{ev}</div><div class="bar"><span style="width:{th['ev_o']}%"></span></div><div class="pct">%{th['ev_o']}</div></div>
-        <div class="bar-row"><div class="lbl">Beraberlik</div><div class="bar"><span style="width:{th['ber_o']}%"></span></div><div class="pct">%{th['ber_o']}</div></div>
-        <div class="bar-row"><div class="lbl">{dep}</div><div class="bar"><span style="width:{th['dep_o']}%"></span></div><div class="pct">%{th['dep_o']}</div></div>
-        <div class="grid3" style="margin-top:14px;">
-            <div class="stat-box"><div class="val">{gp['ev_xg']} - {gp['dep_xg']}</div><div class="lbl">Takım xG</div></div>
-            <div class="stat-box"><div class="val" style="font-size:0.95em;">{th['gol']}</div><div class="lbl">Gol Tahmini</div></div>
-            <div class="stat-box"><div class="val" style="font-size:0.95em;">{th['btts']}</div><div class="lbl">Karşılıklı Gol</div></div>
+        <div class="prob-block">
+            <div class="bar-row"><div class="lbl">{ev}</div><div class="bar"><span style="width:{th['ev_o']}%;background:var(--ev)"></span></div><div class="pct" style="color:var(--ev)">%{th['ev_o']}</div></div>
+            <div class="bar-row"><div class="lbl">Beraberlik</div><div class="bar"><span style="width:{th['ber_o']}%;background:var(--draw)"></span></div><div class="pct" style="color:var(--draw)">%{th['ber_o']}</div></div>
+            <div class="bar-row"><div class="lbl">{dep}</div><div class="bar"><span style="width:{th['dep_o']}%;background:var(--dep)"></span></div><div class="pct" style="color:var(--dep)">%{th['dep_o']}</div></div>
+        </div>
+        <div class="grid3" style="margin-top:12px;">
+            <div class="stat-box"><div class="val">{gp['ev_xg']} - {gp['dep_xg']}</div><div class="lbl">Beklenen Gol (xG)</div></div>
+            <div class="stat-box"><div class="val" style="font-size:0.95rem;">{th['gol']}</div><div class="lbl">2.5 Gol Beklentisi</div></div>
+            <div class="stat-box"><div class="val" style="font-size:0.95rem;">{th['btts']}</div><div class="lbl">Karşılıklı Gol</div></div>
         </div>
     </div>
 
     <div class="card">
-        <h2>📊 Bu Sezon İstatistikleri ({s['son_sezon']})</h2>
-        <table>
-            <tr><th>İstatistik</th><th>{ev}</th><th>{dep}</th></tr>
-            <tr><td>Maç (MP)</td><td>{_safe_int(c1.get('MP', 0))}</td><td>{_safe_int(c2.get('MP', 0))}</td></tr>
-            <tr><td>Gol (Gls)</td><td>{_safe_int(c1.get('Gls', 0))}</td><td>{_safe_int(c2.get('Gls', 0))}</td></tr>
-            <tr><td>Asist (Ast)</td><td>{_safe_int(c1.get('Ast', 0))}</td><td>{_safe_int(c2.get('Ast', 0))}</td></tr>
-            <tr><td>Yediği Gol</td><td>{_safe_int(c1.get('Keeper_GA', 0))}</td><td>{_safe_int(c2.get('Keeper_GA', 0))}</td></tr>
-            <tr><td>Maç Başı Gol</td><td>{_safe_float(c1.get('Gls_pm', 0)):.2f}</td><td>{_safe_float(c2.get('Gls_pm', 0)):.2f}</td></tr>
-            <tr><td>Şut (Sh)</td><td>{_safe_int(c1.get('Sh', 0))}</td><td>{_safe_int(c2.get('Sh', 0))}</td></tr>
-            <tr><td>İsabetli Şut (SoT)</td><td>{_safe_int(c1.get('SoT', 0))}</td><td>{_safe_int(c2.get('SoT', 0))}</td></tr>
-            <tr><td>İsabet %</td><td>%{_safe_float(c1.get('SoT_pct', 0)):.1f}</td><td>%{_safe_float(c2.get('SoT_pct', 0)):.1f}</td></tr>
-            <tr><td>Gol/Şut %</td><td>%{_safe_float(c1.get('G_per_Sh', 0)):.1f}</td><td>%{_safe_float(c2.get('G_per_Sh', 0)):.1f}</td></tr>
-            <tr><td>Posesyon %</td><td>%{_safe_float(c1.get('Poss', 0)):.1f}</td><td>%{_safe_float(c2.get('Poss', 0)):.1f}</td></tr>
-            <tr><td>Sarı Kart</td><td>{_safe_int(c1.get('CrdY', 0))}</td><td>{_safe_int(c2.get('CrdY', 0))}</td></tr>
-            <tr><td>Kırmızı Kart</td><td>{_safe_int(c1.get('CrdR', 0))}</td><td>{_safe_int(c2.get('CrdR', 0))}</td></tr>
-        </table>
+        <h2>📊 Bu Sezon Karşılaştırma <span class="card-sub">{s['son_sezon']}</span></h2>
+        <div class="legend-strip">
+            <span class="legend-ev">● {ev}</span>
+            <span class="legend-dep">{dep} ●</span>
+        </div>
+        {sezon_rows_html}
     </div>
 
     <div class="card">
-        <h2>🏟️ Saha Bazlı Performans ({s['son_sezon']})</h2>
-        <table>
-            <tr><th>İstatistik</th><th>{ev} (İç Saha)</th><th>{dep} (Deplasman)</th></tr>
-            <tr><td>Maç</td><td>{hs['mac']}</td><td>{as_['mac']}</td></tr>
-            <tr><td>Galibiyet</td><td>{hs['galibiyet']} (%{hs['galibiyet_yuzde']})</td><td>{as_['galibiyet']} (%{as_['galibiyet_yuzde']})</td></tr>
-            <tr><td>Beraberlik</td><td>{hs['beraberlik']} (%{hs['beraberlik_yuzde']})</td><td>{as_['beraberlik']} (%{as_['beraberlik_yuzde']})</td></tr>
-            <tr><td>Mağlubiyet</td><td>{hs['maglubiyet']} (%{hs['maglubiyet_yuzde']})</td><td>{as_['maglubiyet']} (%{as_['maglubiyet_yuzde']})</td></tr>
-            <tr><td>Atılan Gol</td><td>{hs['atilan_gol']}</td><td>{as_['atilan_gol']}</td></tr>
-            <tr><td>Yenen Gol</td><td>{hs['yenen_gol']}</td><td>{as_['yenen_gol']}</td></tr>
-            <tr><td>Maç Başı Gol</td><td>{hs['gol_pm']}</td><td>{as_['gol_pm']}</td></tr>
-            <tr><td>Maç Başı Yenen</td><td>{hs['yenen_gol_pm']}</td><td>{as_['yenen_gol_pm']}</td></tr>
-        </table>
+        <h2>🏟️ Bu Sezon Tüm Maç Skorları <span class="card-sub">İç Saha &amp; Deplasman</span></h2>
+        <div class="venue-grid">
+            <div class="venue-col">
+                <div class="venue-title ev"><span>🏠 {ev}</span><span class="card-sub">İç Saha ({hs['mac']})</span></div>
+                <div class="venue-mini">
+                    <div><strong>{hs['galibiyet']}</strong><span style="color:var(--ev)">G (%{hs['galibiyet_yuzde']})</span></div>
+                    <div><strong>{hs['beraberlik']}</strong><span style="color:var(--draw)">B (%{hs['beraberlik_yuzde']})</span></div>
+                    <div><strong>{hs['maglubiyet']}</strong><span style="color:var(--loss)">M (%{hs['maglubiyet_yuzde']})</span></div>
+                </div>
+                <div class="venue-avg">
+                    <span>Gol: <b>{hs['atilan_gol']}-{hs['yenen_gol']}</b></span>
+                    <span>Ort: <b>{hs['gol_pm']}-{hs['yenen_gol_pm']}</b></span>
+                </div>
+                <div class="matches-stack">
+                    {ev_all_html if ev_all_html else '<div class="badge">Bu sezon iç saha maçı yok.</div>'}
+                </div>
+            </div>
 
-        {f'<h3 style="margin:16px 0 6px 0;font-size:0.95em;color:#aaa;">{ev} - Son {len(hs["son5"])} İç Saha</h3><ul class="mac-list">{hs_son5_html}</ul>' if hs_son5_html else ''}
-        {f'<h3 style="margin:16px 0 6px 0;font-size:0.95em;color:#aaa;">{dep} - Son {len(as_["son5"])} Deplasman</h3><ul class="mac-list">{as_son5_html}</ul>' if as_son5_html else ''}
+            <div class="venue-col">
+                <div class="venue-title dep"><span>✈️ {dep}</span><span class="card-sub">Deplasman ({as_['mac']})</span></div>
+                <div class="venue-mini">
+                    <div><strong>{as_['galibiyet']}</strong><span style="color:var(--ev)">G (%{as_['galibiyet_yuzde']})</span></div>
+                    <div><strong>{as_['beraberlik']}</strong><span style="color:var(--draw)">B (%{as_['beraberlik_yuzde']})</span></div>
+                    <div><strong>{as_['maglubiyet']}</strong><span style="color:var(--loss)">M (%{as_['maglubiyet_yuzde']})</span></div>
+                </div>
+                <div class="venue-avg">
+                    <span>Gol: <b>{as_['atilan_gol']}-{as_['yenen_gol']}</b></span>
+                    <span>Ort: <b>{as_['gol_pm']}-{as_['yenen_gol_pm']}</b></span>
+                </div>
+                <div class="matches-stack">
+                    {dep_all_html if dep_all_html else '<div class="badge">Bu sezon deplasman maçı yok.</div>'}
+                </div>
+            </div>
+        </div>
     </div>
 
     <div class="card">
-        <h2>📊 Genel İstatistikler (Bütün Sezonlara Göre)</h2>
-        <table>
-            <tr><th>İstatistik</th><th>{ev} ({_safe_int(h1.get('Sezon_Sayisi', 0))} sezon)</th><th>{dep} ({_safe_int(h2.get('Sezon_Sayisi', 0))} sezon)</th></tr>
-            <tr><td>Toplam Maç</td><td>{_safe_int(h1.get('Toplam_MP', 0))}</td><td>{_safe_int(h2.get('Toplam_MP', 0))}</td></tr>
-            <tr><td>Toplam Gol</td><td>{_safe_int(h1.get('Toplam_Gls', 0))}</td><td>{_safe_int(h2.get('Toplam_Gls', 0))}</td></tr>
-            <tr><td>Toplam Yenen</td><td>{_safe_int(h1.get('Toplam_GA', 0))}</td><td>{_safe_int(h2.get('Toplam_GA', 0))}</td></tr>
-            <tr><td>Toplam Şut</td><td>{_safe_int(h1.get('Toplam_Sh', 0))}</td><td>{_safe_int(h2.get('Toplam_Sh', 0))}</td></tr>
-            <tr><td>Toplam İsabet</td><td>{_safe_int(h1.get('Toplam_SoT', 0))}</td><td>{_safe_int(h2.get('Toplam_SoT', 0))}</td></tr>
-            <tr><td>Maç Başı Gol</td><td>{_safe_float(h1.get('Gls_pm', 0)):.2f}</td><td>{_safe_float(h2.get('Gls_pm', 0)):.2f}</td></tr>
-            <tr><td>İsabet %</td><td>%{_safe_float(h1.get('SoT_pct', 0)):.1f}</td><td>%{_safe_float(h2.get('SoT_pct', 0)):.1f}</td></tr>
-            <tr><td>Posesyon %</td><td>%{_safe_float(h1.get('Ort_Poss', 0)):.1f}</td><td>%{_safe_float(h2.get('Ort_Poss', 0)):.1f}</td></tr>
-            <tr><td>Sezon Aralığı</td><td>{h1.get('Ilk_Sezon', '-')} → {h1.get('Son_Sezon', '-')}</td><td>{h2.get('Ilk_Sezon', '-')} → {h2.get('Son_Sezon', '-')}</td></tr>
-        </table>
+        <h2>📚 Tüm Sezonlar Karşılaştırma <span class="card-sub">Genel Performans</span></h2>
+        <div class="legend-strip">
+            <span class="legend-ev">● {ev} ({_safe_int(h1.get('Sezon_Sayisi', 0))} sezon)</span>
+            <span class="legend-dep">{dep} ({_safe_int(h2.get('Sezon_Sayisi', 0))} sezon) ●</span>
+        </div>
+        {genel_rows_html}
+        <div class="meta-line">
+            <span>{ev}: {h1.get('Ilk_Sezon', '-')} → {h1.get('Son_Sezon', '-')}</span>
+            <span>{dep}: {h2.get('Ilk_Sezon', '-')} → {h2.get('Son_Sezon', '-')}</span>
+        </div>
     </div>
 
     <div class="card">
         <h2>🤝 İkili Rekabet (H2H)</h2>
         <div class="grid3">
-            <div class="stat-box"><div class="val">{h2h_stats['ev_g']}</div><div class="lbl">{ev} galibiyet</div></div>
-            <div class="stat-box"><div class="val">{h2h_stats['ber']}</div><div class="lbl">Beraberlik</div></div>
-            <div class="stat-box"><div class="val">{h2h_stats['dep_g']}</div><div class="lbl">{dep} galibiyet</div></div>
+            <div class="stat-box"><div class="val">{h2h_stats['ev_g']}</div><div class="lbl">{ev} Galibiyet</div></div>
+            <div class="stat-box"><div class="val" style="color:var(--draw)">{h2h_stats['ber']}</div><div class="lbl">Beraberlik</div></div>
+            <div class="stat-box dep-box"><div class="val">{h2h_stats['dep_g']}</div><div class="lbl">{dep} Galibiyet</div></div>
         </div>
         <table style="margin-top:14px;">
             <tr><th>Tarih</th><th>Ev</th><th>Skor</th><th>Deplasman</th><th>Sonuç</th></tr>
@@ -720,51 +1030,48 @@ INDEX_HTML = """<!DOCTYPE html>
     <style>
         * { box-sizing: border-box; }
         body {
-            font-family: 'Segoe UI', sans-serif;
-            background: linear-gradient(135deg, #1a1a2e, #16213e, #0f3460);
-            color: #fff; min-height: 100vh; margin: 0; padding: 20px;
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+            background: radial-gradient(circle at top, #1e293b 0%, #0b1120 60%, #060a14 100%);
+            color: #f8fafc; min-height: 100vh; margin: 0; padding: 20px;
             display: flex; justify-content: center; align-items: center;
         }
         .container {
-            background: rgba(255,255,255,0.1); backdrop-filter: blur(10px);
-            border-radius: 20px; padding: 40px; max-width: 500px;
-            width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+            background: rgba(30, 41, 59, 0.78); backdrop-filter: blur(12px);
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            border-radius: 22px; padding: 36px 28px; max-width: 480px;
+            width: 100%; box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
         }
-        h1 { text-align: center; font-size: 2.2em; margin: 0 0 10px 0; }
-        h1 span { color: #4CAF50; }
-        .subtitle { text-align: center; color: #aaa; margin-bottom: 25px; font-size: 0.9em; }
-        .form-group { margin-bottom: 18px; }
-        label { display: block; margin-bottom: 6px; font-weight: bold; color: #ddd; font-size: 0.95em; }
+        h1 { text-align: center; font-size: 2rem; margin: 0 0 8px 0; }
+        h1 span { color: #34d399; }
+        .subtitle { text-align: center; color: #94a3b8; margin-bottom: 24px; font-size: 0.92rem; }
+        .form-group { margin-bottom: 16px; }
+        label { display: block; margin-bottom: 7px; font-weight: 600; color: #e2e8f0; font-size: 0.92rem; }
         select {
-            width: 100%; padding: 12px 15px; border: none; border-radius: 10px;
-            background: rgba(255,255,255,0.15); color: #fff; font-size: 1em;
+            width: 100%; padding: 12px 14px; border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 12px;
+            background: rgba(15, 23, 42, 0.85); color: #f8fafc; font-size: 0.98rem;
             cursor: pointer;
         }
-        select:focus { outline: none; box-shadow: 0 0 0 2px #4CAF50; }
-        select option { background: #1a1a2e; color: #fff; }
+        select:focus { outline: none; border-color: #34d399; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25); }
         button {
-            width: 100%; padding: 14px; border: none; border-radius: 10px;
-            background: linear-gradient(135deg, #4CAF50, #2E7D32);
-            color: #fff; font-size: 1.15em; font-weight: bold;
+            width: 100%; padding: 14px; border: none; border-radius: 12px;
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: #fff; font-size: 1.08rem; font-weight: 700;
             cursor: pointer; margin-top: 10px;
         }
-        button:hover { transform: scale(1.02); }
+        button:hover { filter: brightness(1.06); }
         .error {
-            background: rgba(255,0,0,0.2); border: 1px solid #ff4444;
-            padding: 10px; border-radius: 10px; margin-top: 15px; color: #ff6b6b;
-            text-align: center;
+            background: rgba(248, 113, 113, 0.15); border: 1px solid rgba(248, 113, 113, 0.45);
+            padding: 10px; border-radius: 12px; margin-top: 14px; color: #fca5a5;
+            text-align: center; font-size: 0.88rem;
         }
-        .footer { text-align: center; color: #666; font-size: 0.8em; margin-top: 20px; }
+        .footer { text-align: center; color: #64748b; font-size: 0.8rem; margin-top: 20px; }
 
         @media (max-width: 768px) {
-            body { padding: 12px; align-items: flex-start; padding-top: 20px; }
-            .container { padding: 25px 20px; border-radius: 15px; max-width: 100%; }
-            h1 { font-size: 1.8em; }
-            .subtitle { font-size: 0.85em; margin-bottom: 20px; }
-            label { font-size: 1em; margin-bottom: 8px; }
-            select { font-size: 16px; padding: 14px 15px; }
-            button { font-size: 1.2em; padding: 16px; margin-top: 15px; }
-            .form-group { margin-bottom: 15px; }
+            body { padding: 14px; align-items: flex-start; padding-top: 24px; }
+            .container { padding: 24px 18px; border-radius: 18px; max-width: 100%; }
+            h1 { font-size: 1.75rem; }
+            select { font-size: 16px; padding: 13px 14px; }
+            button { font-size: 1.08rem; padding: 15px; margin-top: 14px; }
         }
     </style>
 </head>
