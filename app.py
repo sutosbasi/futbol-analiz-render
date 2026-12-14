@@ -1,6 +1,7 @@
 import os
 import time
 import math
+import traceback
 import threading
 import urllib.request
 from typing import Dict, Any, List
@@ -9,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.1.0")
+app = FastAPI(title="Futbol Analiz ve Tahmin Sistemi", version="3.1.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,7 +19,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Yayinlanmis Google E-Tablolar CSV Linkleri (2PACX-1v... taban adresi)
 PUB_BASE_URL = os.getenv(
     "PUB_BASE_URL",
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vTtqBM1_NZVLYBt8UsVoF-JhVLqmiqIuRdQ0exYjzHkz2HODP8VotAfitZdBuwjjxXmiRPVhWcm1yE5/pub",
@@ -44,7 +44,6 @@ COKLU_SEZON_CSV_URL = os.getenv(
 CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "600"))
 _cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 
-# Katman 2: Render uykuya gecmesini engellemek icin arka planda periyodik keep-alive ping
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
 KEEPALIVE_INTERVAL = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "600"))
 
@@ -76,6 +75,30 @@ def _clean_numeric(series: pd.Series) -> pd.Series:
     ).fillna(0.0)
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return default
+        num = pd.to_numeric(str(val).replace(",", ".").strip(), errors="coerce")
+        if pd.isna(num):
+            return default
+        return int(round(float(num)))
+    except Exception:
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        num = pd.to_numeric(str(val).replace("%", "").replace(",", ".").strip(), errors="coerce")
+        if pd.isna(num):
+            return default
+        return float(num)
+    except Exception:
+        return default
+
+
 def load_sheets_data(force_refresh: bool = False) -> Dict[str, pd.DataFrame]:
     now = time.time()
     if not force_refresh and _cache["data"] is not None and (now - _cache["timestamp"] < CACHE_TTL):
@@ -96,9 +119,14 @@ def load_sheets_data(force_refresh: bool = False) -> Dict[str, pd.DataFrame]:
             return _cache["data"]
         raise HTTPException(status_code=502, detail=f"Yayinlanan CSV verisi okunamadi: {str(e)}")
 
-    df_maclar.columns = [c.strip() for c in df_maclar.columns]
-    df_takim.columns = [c.strip() for c in df_takim.columns]
-    df_coklu.columns = [c.strip() for c in df_coklu.columns]
+    df_maclar.columns = [str(c).strip() for c in df_maclar.columns]
+    df_takim.columns = [str(c).strip() for c in df_takim.columns]
+    df_coklu.columns = [str(c).strip() for c in df_coklu.columns]
+
+    for df in (df_maclar, df_takim, df_coklu):
+        for col in ("Lig", "Takim", "Ev_Sahibi", "Deplasman", "Sezon", "Son_Sezon", "Ilk_Sezon", "Tarih"):
+            if col in df.columns:
+                df[col] = df[col].astype(str).str.strip()
 
     for col in ["Ev_Gol", "Dep_Gol", "Toplam_Gol"]:
         if col in df_maclar.columns:
@@ -114,21 +142,30 @@ def load_sheets_data(force_refresh: bool = False) -> Dict[str, pd.DataFrame]:
             df_takim[col] = _clean_numeric(df_takim[col])
 
     df_takim_latest = df_takim.drop_duplicates(subset=["Lig", "Takim"], keep="last").copy()
-    mask_mp = df_takim_latest["MP"] > 0
-    df_takim_latest.loc[mask_mp, "Gls_pm"] = df_takim_latest.loc[mask_mp, "Gls"] / df_takim_latest.loc[mask_mp, "MP"]
-    ga_col = "Keeper_GA" if "Keeper_GA" in df_takim_latest.columns else "GA"
-    df_takim_latest.loc[mask_mp, "Keeper_GA"] = _clean_numeric(df_takim_latest.loc[mask_mp, ga_col])
-    df_takim_latest.loc[mask_mp, "GA_pm"] = df_takim_latest.loc[mask_mp, "Keeper_GA"] / df_takim_latest.loc[mask_mp, "MP"]
-    df_takim_latest.loc[mask_mp, "Keeper_GA_pm"] = df_takim_latest.loc[mask_mp, "GA_pm"]
-    df_takim_latest.loc[mask_mp, "Sh_pm"] = df_takim_latest.loc[mask_mp, "Sh"] / df_takim_latest.loc[mask_mp, "MP"]
-    df_takim_latest.loc[mask_mp, "SoT_pm"] = df_takim_latest.loc[mask_mp, "SoT"] / df_takim_latest.loc[mask_mp, "MP"]
+    if "MP" in df_takim_latest.columns:
+        mask_mp = df_takim_latest["MP"] > 0
+        if "Gls" in df_takim_latest.columns:
+            df_takim_latest.loc[mask_mp, "Gls_pm"] = df_takim_latest.loc[mask_mp, "Gls"] / df_takim_latest.loc[mask_mp, "MP"]
+        ga_col = "Keeper_GA" if "Keeper_GA" in df_takim_latest.columns else ("GA" if "GA" in df_takim_latest.columns else None)
+        if ga_col:
+            df_takim_latest["Keeper_GA"] = _clean_numeric(df_takim_latest[ga_col])
+            df_takim_latest.loc[mask_mp, "GA_pm"] = df_takim_latest.loc[mask_mp, "Keeper_GA"] / df_takim_latest.loc[mask_mp, "MP"]
+            df_takim_latest.loc[mask_mp, "Keeper_GA_pm"] = df_takim_latest.loc[mask_mp, "GA_pm"]
+        if "Sh" in df_takim_latest.columns:
+            df_takim_latest.loc[mask_mp, "Sh_pm"] = df_takim_latest.loc[mask_mp, "Sh"] / df_takim_latest.loc[mask_mp, "MP"]
+        if "SoT" in df_takim_latest.columns:
+            df_takim_latest.loc[mask_mp, "SoT_pm"] = df_takim_latest.loc[mask_mp, "SoT"] / df_takim_latest.loc[mask_mp, "MP"]
 
-    mask_sh = df_takim_latest["Sh"] > 0
-    df_takim_latest.loc[mask_sh, "SoT_pct"] = (df_takim_latest.loc[mask_sh, "SoT"] / df_takim_latest.loc[mask_sh, "Sh"]) * 100
-    df_takim_latest.loc[mask_sh, "G_per_Sh"] = (df_takim_latest.loc[mask_sh, "Gls"] / df_takim_latest.loc[mask_sh, "Sh"]) * 100
+    if "Sh" in df_takim_latest.columns:
+        mask_sh = df_takim_latest["Sh"] > 0
+        if "SoT" in df_takim_latest.columns:
+            df_takim_latest.loc[mask_sh, "SoT_pct"] = (df_takim_latest.loc[mask_sh, "SoT"] / df_takim_latest.loc[mask_sh, "Sh"]) * 100
+        if "Gls" in df_takim_latest.columns:
+            df_takim_latest.loc[mask_sh, "G_per_Sh"] = (df_takim_latest.loc[mask_sh, "Gls"] / df_takim_latest.loc[mask_sh, "Sh"]) * 100
 
-    mask_sot = df_takim_latest["SoT"] > 0
-    df_takim_latest.loc[mask_sot, "G_per_SoT"] = (df_takim_latest.loc[mask_sot, "Gls"] / df_takim_latest.loc[mask_sot, "SoT"]) * 100
+    if "SoT" in df_takim_latest.columns and "Gls" in df_takim_latest.columns:
+        mask_sot = df_takim_latest["SoT"] > 0
+        df_takim_latest.loc[mask_sot, "G_per_SoT"] = (df_takim_latest.loc[mask_sot, "Gls"] / df_takim_latest.loc[mask_sot, "SoT"]) * 100
 
     for col in ["Sezon_Sayisi", "Toplam_MP", "Toplam_Gls", "Gls_pm", "Toplam_Sh", "Toplam_SoT", "SoT_pct", "G_per_SoT", "Ort_Poss", "Toplam_GA"]:
         if col in df_coklu.columns:
@@ -151,53 +188,64 @@ def poisson_prob(k: int, lam: float) -> float:
 
 
 def _venue_summary(m_cur: pd.DataFrame, team: str, venue: str) -> Dict[str, Any]:
-    if venue == "home":
+    if m_cur.empty or "Ev_Sahibi" not in m_cur.columns or "Deplasman" not in m_cur.columns:
+        sub = pd.DataFrame()
+    elif venue == "home":
         sub = m_cur[m_cur["Ev_Sahibi"] == team]
-        gf = sub["Ev_Gol"] if not sub.empty else pd.Series(dtype=float)
-        ga = sub["Dep_Gol"] if not sub.empty else pd.Series(dtype=float)
-        wins = int((gf > ga).sum())
-        draws = int((gf == ga).sum())
-        losses = int((gf < ga).sum())
-        opponent_col = "Deplasman"
     else:
         sub = m_cur[m_cur["Deplasman"] == team]
-        gf = sub["Dep_Gol"] if not sub.empty else pd.Series(dtype=float)
-        ga = sub["Ev_Gol"] if not sub.empty else pd.Series(dtype=float)
-        wins = int((gf > ga).sum())
-        draws = int((gf == ga).sum())
-        losses = int((gf < ga).sum())
-        opponent_col = "Ev_Sahibi"
 
+    if sub.empty:
+        return {
+            "mac": 0, "galibiyet": 0, "galibiyet_yuzde": 0.0,
+            "beraberlik": 0, "beraberlik_yuzde": 0.0,
+            "maglubiyet": 0, "maglubiyet_yuzde": 0.0,
+            "atilan_gol": 0, "yenen_gol": 0,
+            "gol_pm": 0.0, "yenen_gol_pm": 0.0, "son5": [],
+        }
+
+    ev_gol_s = _clean_numeric(sub["Ev_Gol"]) if "Ev_Gol" in sub.columns else pd.Series(0.0, index=sub.index)
+    dep_gol_s = _clean_numeric(sub["Dep_Gol"]) if "Dep_Gol" in sub.columns else pd.Series(0.0, index=sub.index)
+
+    if venue == "home":
+        gf, ga, opponent_col = ev_gol_s, dep_gol_s, "Deplasman"
+    else:
+        gf, ga, opponent_col = dep_gol_s, ev_gol_s, "Ev_Sahibi"
+
+    wins = int((gf > ga).sum())
+    draws = int((gf == ga).sum())
+    losses = int((gf < ga).sum())
     total = len(sub)
-    gf_sum = float(gf.sum()) if total > 0 else 0.0
-    ga_sum = float(ga.sum()) if total > 0 else 0.0
+    gf_sum = float(gf.sum())
+    ga_sum = float(ga.sum())
 
     son5: List[Dict[str, Any]] = []
-    if total > 0:
-        recent = sub.tail(5).iloc[::-1]
-        for _, r in recent.iterrows():
-            my_g = int(r["Ev_Gol"] if venue == "home" else r["Dep_Gol"])
-            opp_g = int(r["Dep_Gol"] if venue == "home" else r["Ev_Gol"])
-            son5.append({
-                "tarih": str(r.get("Tarih", "")),
-                "rakip": str(r.get(opponent_col, "")),
-                "skor": f"{my_g}-{opp_g}" if venue == "home" else f"{opp_g}-{my_g}",
-                "kazandi": my_g > opp_g,
-                "berabere": my_g == opp_g,
-            })
+    recent = sub.tail(5).iloc[::-1]
+    for _, r in recent.iterrows():
+        hg = _safe_int(r.get("Ev_Gol", 0))
+        ag = _safe_int(r.get("Dep_Gol", 0))
+        my_g = hg if venue == "home" else ag
+        opp_g = ag if venue == "home" else hg
+        son5.append({
+            "tarih": str(r.get("Tarih", "")),
+            "rakip": str(r.get(opponent_col, "")),
+            "skor": f"{hg}-{ag}",
+            "kazandi": my_g > opp_g,
+            "berabere": my_g == opp_g,
+        })
 
     return {
         "mac": total,
         "galibiyet": wins,
-        "galibiyet_yuzde": round((wins / total) * 100, 1) if total > 0 else 0.0,
+        "galibiyet_yuzde": round((wins / total) * 100, 1),
         "beraberlik": draws,
-        "beraberlik_yuzde": round((draws / total) * 100, 1) if total > 0 else 0.0,
+        "beraberlik_yuzde": round((draws / total) * 100, 1),
         "maglubiyet": losses,
-        "maglubiyet_yuzde": round((losses / total) * 100, 1) if total > 0 else 0.0,
-        "atilan_gol": int(gf_sum),
-        "yenen_gol": int(ga_sum),
-        "gol_pm": round(gf_sum / total, 2) if total > 0 else 0.0,
-        "yenen_gol_pm": round(ga_sum / total, 2) if total > 0 else 0.0,
+        "maglubiyet_yuzde": round((losses / total) * 100, 1),
+        "atilan_gol": int(round(gf_sum)),
+        "yenen_gol": int(round(ga_sum)),
+        "gol_pm": round(gf_sum / total, 2),
+        "yenen_gol_pm": round(ga_sum / total, 2),
         "son5": son5,
     }
 
@@ -223,8 +271,8 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
 
     son_sezon = str(ev_hist.get("Son_Sezon") or dep_hist.get("Son_Sezon") or "2026-2027")
 
-    m_lig = df_maclar[df_maclar["Lig"] == lig]
-    m_cur = m_lig[m_lig["Sezon"] == son_sezon]
+    m_lig = df_maclar[df_maclar["Lig"] == lig] if "Lig" in df_maclar.columns else pd.DataFrame()
+    m_cur = m_lig[m_lig["Sezon"] == son_sezon] if (not m_lig.empty and "Sezon" in m_lig.columns) else pd.DataFrame()
 
     ev_ic_saha = _venue_summary(m_cur, ev, "home")
     dep_dis_saha = _venue_summary(m_cur, dep, "away")
@@ -232,25 +280,35 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
     ev_home_win_rate = (ev_ic_saha["galibiyet_yuzde"] / 100.0) if ev_ic_saha["mac"] > 0 else 0.5
     dep_away_win_rate = (dep_dis_saha["galibiyet_yuzde"] / 100.0) if dep_dis_saha["mac"] > 0 else 0.35
 
+    ev_gls_pm = _safe_float(ev_cur.get("Gls_pm", 0))
+    ev_ga_pm = _safe_float(ev_cur.get("GA_pm", 0))
+    ev_sot_pct = _safe_float(ev_cur.get("SoT_pct", 33.0))
+    ev_poss = _safe_float(ev_cur.get("Poss", 50.0))
+
+    dep_gls_pm = _safe_float(dep_cur.get("Gls_pm", 0))
+    dep_ga_pm = _safe_float(dep_cur.get("GA_pm", 0))
+    dep_sot_pct = _safe_float(dep_cur.get("SoT_pct", 33.0))
+    dep_poss = _safe_float(dep_cur.get("Poss", 50.0))
+
     ev_power = round(
         1500
-        + (ev_cur["Gls_pm"] - ev_cur["GA_pm"]) * 140
-        + (ev_cur["SoT_pct"] - 33.0) * 6
-        + (ev_cur["Poss"] - 50.0) * 4
+        + (ev_gls_pm - ev_ga_pm) * 140
+        + (ev_sot_pct - 33.0) * 6
+        + (ev_poss - 50.0) * 4
         + ev_home_win_rate * 120,
         1,
     )
     dep_power = round(
         1500
-        + (dep_cur["Gls_pm"] - dep_cur["GA_pm"]) * 140
-        + (dep_cur["SoT_pct"] - 33.0) * 6
-        + (dep_cur["Poss"] - 50.0) * 4
+        + (dep_gls_pm - dep_ga_pm) * 140
+        + (dep_sot_pct - 33.0) * 6
+        + (dep_poss - 50.0) * 4
         + dep_away_win_rate * 120,
         1,
     )
 
-    ev_xg = round(max(0.25, (ev_cur["Gls_pm"] * 0.6 + dep_cur["GA_pm"] * 0.4) * 1.08), 2)
-    dep_xg = round(max(0.20, (dep_cur["Gls_pm"] * 0.6 + ev_cur["GA_pm"] * 0.4) * 0.94), 2)
+    ev_xg = round(max(0.25, (ev_gls_pm * 0.6 + dep_ga_pm * 0.4) * 1.08), 2)
+    dep_xg = round(max(0.20, (dep_gls_pm * 0.6 + ev_ga_pm * 0.4) * 0.94), 2)
     bek_gol = round(ev_xg + dep_xg, 2)
 
     p_ms1 = p_ms0 = p_ms2 = p_over25 = p_btts = 0.0
@@ -284,45 +342,46 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
         tahmin_sonuc = "Beraberlik (MS 0)"
         guven = ber_o
 
-    h2h_df = m_lig[
-        ((m_lig["Ev_Sahibi"] == ev) & (m_lig["Deplasman"] == dep))
-        | ((m_lig["Ev_Sahibi"] == dep) & (m_lig["Deplasman"] == ev))
-    ].tail(10).iloc[::-1]
-
     ev_g = ber_g = dep_g = 0
     h2h_list: List[Dict[str, Any]] = []
-    for _, r in h2h_df.iterrows():
-        h_team = str(r.get("Ev_Sahibi", ""))
-        a_team = str(r.get("Deplasman", ""))
-        hg = int(r.get("Ev_Gol", 0))
-        ag = int(r.get("Dep_Gol", 0))
-        if hg > ag:
-            winner = h_team
-            sonuc_txt = f"{h_team} Kazandı"
-        elif ag > hg:
-            winner = a_team
-            sonuc_txt = f"{a_team} Kazandı"
-        else:
-            winner = None
-            sonuc_txt = "Beraberlik"
+    if not m_lig.empty and "Ev_Sahibi" in m_lig.columns and "Deplasman" in m_lig.columns:
+        h2h_df = m_lig[
+            ((m_lig["Ev_Sahibi"] == ev) & (m_lig["Deplasman"] == dep))
+            | ((m_lig["Ev_Sahibi"] == dep) & (m_lig["Deplasman"] == ev))
+        ].tail(10).iloc[::-1]
 
-        if winner == ev:
-            ev_g += 1
-        elif winner == dep:
-            dep_g += 1
-        else:
-            ber_g += 1
+        for _, r in h2h_df.iterrows():
+            h_team = str(r.get("Ev_Sahibi", ""))
+            a_team = str(r.get("Deplasman", ""))
+            hg = _safe_int(r.get("Ev_Gol", 0))
+            ag = _safe_int(r.get("Dep_Gol", 0))
+            if hg > ag:
+                winner = h_team
+                sonuc_txt = f"{h_team} Kazandı"
+            elif ag > hg:
+                winner = a_team
+                sonuc_txt = f"{a_team} Kazandı"
+            else:
+                winner = None
+                sonuc_txt = "Beraberlik"
 
-        h2h_list.append({
-            "tarih": str(r.get("Tarih", "")),
-            "sezon": str(r.get("Sezon", "")),
-            "ev": h_team,
-            "dep": a_team,
-            "ev_gol": hg,
-            "dep_gol": ag,
-            "skor": f"{hg} - {ag}",
-            "sonuc": sonuc_txt,
-        })
+            if winner == ev:
+                ev_g += 1
+            elif winner == dep:
+                dep_g += 1
+            else:
+                ber_g += 1
+
+            h2h_list.append({
+                "tarih": str(r.get("Tarih", "")),
+                "sezon": str(r.get("Sezon", "")),
+                "ev": h_team,
+                "dep": a_team,
+                "ev_gol": hg,
+                "dep_gol": ag,
+                "skor": f"{hg} - {ag}",
+                "sonuc": sonuc_txt,
+            })
 
     return {
         "ev": ev,
@@ -396,7 +455,13 @@ def analyze_match(
     dep: str = Query(...),
     refresh: bool = False,
 ):
-    return _build_analysis_payload(lig=lig, ev=ev, dep=dep, refresh=refresh)
+    try:
+        return _build_analysis_payload(lig=lig, ev=ev, dep=dep, refresh=refresh)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Analiz hatasi: {str(exc)}")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -414,8 +479,18 @@ async def analiz_post(request: Request):
         return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", '<div class="error">Lütfen lig ve iki takım seçin.</div>'), status_code=400)
     if ev == dep:
         return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", '<div class="error">Aynı takımı seçemezsin!</div>'), status_code=400)
-    payload = _build_analysis_payload(lig=lig, ev=ev, dep=dep, refresh=False)
-    return render_sonuc_html(payload)
+    try:
+        payload = _build_analysis_payload(lig=lig, ev=ev, dep=dep, refresh=False)
+        return render_sonuc_html(payload)
+    except HTTPException as http_exc:
+        return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", f'<div class="error">{http_exc.detail}</div>'), status_code=http_exc.status_code)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(tb)
+        return HTMLResponse(
+            INDEX_HTML.replace("<!--ERROR-->", f'<div class="error">Analiz sırasında hata oluştu: {str(exc)}</div>'),
+            status_code=500,
+        )
 
 
 def render_sonuc_html(s: Dict[str, Any]) -> str:
@@ -555,18 +630,18 @@ def render_sonuc_html(s: Dict[str, Any]) -> str:
         <h2>📊 Bu Sezon İstatistikleri ({s['son_sezon']})</h2>
         <table>
             <tr><th>İstatistik</th><th>{ev}</th><th>{dep}</th></tr>
-            <tr><td>Maç (MP)</td><td>{int(c1.get('MP', 0))}</td><td>{int(c2.get('MP', 0))}</td></tr>
-            <tr><td>Gol (Gls)</td><td>{int(c1.get('Gls', 0))}</td><td>{int(c2.get('Gls', 0))}</td></tr>
-            <tr><td>Asist (Ast)</td><td>{int(c1.get('Ast', 0))}</td><td>{int(c2.get('Ast', 0))}</td></tr>
-            <tr><td>Yediği Gol</td><td>{int(c1.get('Keeper_GA', 0))}</td><td>{int(c2.get('Keeper_GA', 0))}</td></tr>
-            <tr><td>Maç Başı Gol</td><td>{float(c1.get('Gls_pm', 0)):.2f}</td><td>{float(c2.get('Gls_pm', 0)):.2f}</td></tr>
-            <tr><td>Şut (Sh)</td><td>{int(c1.get('Sh', 0))}</td><td>{int(c2.get('Sh', 0))}</td></tr>
-            <tr><td>İsabetli Şut (SoT)</td><td>{int(c1.get('SoT', 0))}</td><td>{int(c2.get('SoT', 0))}</td></tr>
-            <tr><td>İsabet %</td><td>%{float(c1.get('SoT_pct', 0)):.1f}</td><td>%{float(c2.get('SoT_pct', 0)):.1f}</td></tr>
-            <tr><td>Gol/Şut %</td><td>%{float(c1.get('G_per_Sh', 0)):.1f}</td><td>%{float(c2.get('G_per_Sh', 0)):.1f}</td></tr>
-            <tr><td>Posesyon %</td><td>%{float(c1.get('Poss', 0)):.1f}</td><td>%{float(c2.get('Poss', 0)):.1f}</td></tr>
-            <tr><td>Sarı Kart</td><td>{int(c1.get('CrdY', 0))}</td><td>{int(c2.get('CrdY', 0))}</td></tr>
-            <tr><td>Kırmızı Kart</td><td>{int(c1.get('CrdR', 0))}</td><td>{int(c2.get('CrdR', 0))}</td></tr>
+            <tr><td>Maç (MP)</td><td>{_safe_int(c1.get('MP', 0))}</td><td>{_safe_int(c2.get('MP', 0))}</td></tr>
+            <tr><td>Gol (Gls)</td><td>{_safe_int(c1.get('Gls', 0))}</td><td>{_safe_int(c2.get('Gls', 0))}</td></tr>
+            <tr><td>Asist (Ast)</td><td>{_safe_int(c1.get('Ast', 0))}</td><td>{_safe_int(c2.get('Ast', 0))}</td></tr>
+            <tr><td>Yediği Gol</td><td>{_safe_int(c1.get('Keeper_GA', 0))}</td><td>{_safe_int(c2.get('Keeper_GA', 0))}</td></tr>
+            <tr><td>Maç Başı Gol</td><td>{_safe_float(c1.get('Gls_pm', 0)):.2f}</td><td>{_safe_float(c2.get('Gls_pm', 0)):.2f}</td></tr>
+            <tr><td>Şut (Sh)</td><td>{_safe_int(c1.get('Sh', 0))}</td><td>{_safe_int(c2.get('Sh', 0))}</td></tr>
+            <tr><td>İsabetli Şut (SoT)</td><td>{_safe_int(c1.get('SoT', 0))}</td><td>{_safe_int(c2.get('SoT', 0))}</td></tr>
+            <tr><td>İsabet %</td><td>%{_safe_float(c1.get('SoT_pct', 0)):.1f}</td><td>%{_safe_float(c2.get('SoT_pct', 0)):.1f}</td></tr>
+            <tr><td>Gol/Şut %</td><td>%{_safe_float(c1.get('G_per_Sh', 0)):.1f}</td><td>%{_safe_float(c2.get('G_per_Sh', 0)):.1f}</td></tr>
+            <tr><td>Posesyon %</td><td>%{_safe_float(c1.get('Poss', 0)):.1f}</td><td>%{_safe_float(c2.get('Poss', 0)):.1f}</td></tr>
+            <tr><td>Sarı Kart</td><td>{_safe_int(c1.get('CrdY', 0))}</td><td>{_safe_int(c2.get('CrdY', 0))}</td></tr>
+            <tr><td>Kırmızı Kart</td><td>{_safe_int(c1.get('CrdR', 0))}</td><td>{_safe_int(c2.get('CrdR', 0))}</td></tr>
         </table>
     </div>
 
@@ -591,15 +666,15 @@ def render_sonuc_html(s: Dict[str, Any]) -> str:
     <div class="card">
         <h2>📊 Genel İstatistikler (Bütün Sezonlara Göre)</h2>
         <table>
-            <tr><th>İstatistik</th><th>{ev} ({int(h1.get('Sezon_Sayisi', 0))} sezon)</th><th>{dep} ({int(h2.get('Sezon_Sayisi', 0))} sezon)</th></tr>
-            <tr><td>Toplam Maç</td><td>{int(h1.get('Toplam_MP', 0))}</td><td>{int(h2.get('Toplam_MP', 0))}</td></tr>
-            <tr><td>Toplam Gol</td><td>{int(h1.get('Toplam_Gls', 0))}</td><td>{int(h2.get('Toplam_Gls', 0))}</td></tr>
-            <tr><td>Toplam Yenen</td><td>{int(h1.get('Toplam_GA', 0))}</td><td>{int(h2.get('Toplam_GA', 0))}</td></tr>
-            <tr><td>Toplam Şut</td><td>{int(h1.get('Toplam_Sh', 0))}</td><td>{int(h2.get('Toplam_Sh', 0))}</td></tr>
-            <tr><td>Toplam İsabet</td><td>{int(h1.get('Toplam_SoT', 0))}</td><td>{int(h2.get('Toplam_SoT', 0))}</td></tr>
-            <tr><td>Maç Başı Gol</td><td>{float(h1.get('Gls_pm', 0)):.2f}</td><td>{float(h2.get('Gls_pm', 0)):.2f}</td></tr>
-            <tr><td>İsabet %</td><td>%{float(h1.get('SoT_pct', 0)):.1f}</td><td>%{float(h2.get('SoT_pct', 0)):.1f}</td></tr>
-            <tr><td>Posesyon %</td><td>%{float(h1.get('Ort_Poss', 0)):.1f}</td><td>%{float(h2.get('Ort_Poss', 0)):.1f}</td></tr>
+            <tr><th>İstatistik</th><th>{ev} ({_safe_int(h1.get('Sezon_Sayisi', 0))} sezon)</th><th>{dep} ({_safe_int(h2.get('Sezon_Sayisi', 0))} sezon)</th></tr>
+            <tr><td>Toplam Maç</td><td>{_safe_int(h1.get('Toplam_MP', 0))}</td><td>{_safe_int(h2.get('Toplam_MP', 0))}</td></tr>
+            <tr><td>Toplam Gol</td><td>{_safe_int(h1.get('Toplam_Gls', 0))}</td><td>{_safe_int(h2.get('Toplam_Gls', 0))}</td></tr>
+            <tr><td>Toplam Yenen</td><td>{_safe_int(h1.get('Toplam_GA', 0))}</td><td>{_safe_int(h2.get('Toplam_GA', 0))}</td></tr>
+            <tr><td>Toplam Şut</td><td>{_safe_int(h1.get('Toplam_Sh', 0))}</td><td>{_safe_int(h2.get('Toplam_Sh', 0))}</td></tr>
+            <tr><td>Toplam İsabet</td><td>{_safe_int(h1.get('Toplam_SoT', 0))}</td><td>{_safe_int(h2.get('Toplam_SoT', 0))}</td></tr>
+            <tr><td>Maç Başı Gol</td><td>{_safe_float(h1.get('Gls_pm', 0)):.2f}</td><td>{_safe_float(h2.get('Gls_pm', 0)):.2f}</td></tr>
+            <tr><td>İsabet %</td><td>%{_safe_float(h1.get('SoT_pct', 0)):.1f}</td><td>%{_safe_float(h2.get('SoT_pct', 0)):.1f}</td></tr>
+            <tr><td>Posesyon %</td><td>%{_safe_float(h1.get('Ort_Poss', 0)):.1f}</td><td>%{_safe_float(h2.get('Ort_Poss', 0)):.1f}</td></tr>
             <tr><td>Sezon Aralığı</td><td>{h1.get('Ilk_Sezon', '-')} → {h1.get('Son_Sezon', '-')}</td><td>{h2.get('Ilk_Sezon', '-')} → {h2.get('Son_Sezon', '-')}</td></tr>
         </table>
     </div>
