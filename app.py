@@ -41,7 +41,11 @@ COKLU_SEZON_CSV_URL = os.getenv(
     "COKLU_SEZON_CSV_URL",
     f"{PUB_BASE_URL}?gid={GID_COKLU_SEZON}&single=true&output=csv" if GID_COKLU_SEZON else "",
 )
-
+GID_EK_IST = os.getenv("GID_EK_IST", "1116316591")
+EK_IST_CSV_URL = os.getenv(
+    "EK_IST_CSV_URL",
+    f"{PUB_BASE_URL}?gid={GID_EK_IST}&single=true&output=csv" if GID_EK_IST else "",
+)
 CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "600"))
 _cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 
@@ -100,6 +104,32 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+# Takim isimlerini kanonik tek bir ad altinda birlestirme eslemeleri
+TEAM_ALIASES: Dict[str, str] = {
+    "gaziantep": "Gaziantep FK",
+    "gaziantep fk": "Gaziantep FK",
+    "gaziantep bb": "Gaziantep FK",
+    "gaziantepspor": "Gaziantep FK",
+}
+
+
+def canonical_team_name(name: Any) -> str:
+    raw = "" if name is None else str(name).strip()
+    if not raw or raw.lower() == "nan":
+        return ""
+    key = " ".join(raw.lower().split())
+    return TEAM_ALIASES.get(key, raw)
+
+
+def _normalize_team_columns(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    for col in ("Takim", "Ev_Sahibi", "Deplasman"):
+        if col in df.columns:
+            df[col] = df[col].apply(canonical_team_name)
+    return df
+
+
 def load_sheets_data(force_refresh: bool = False) -> Dict[str, pd.DataFrame]:
     now = time.time()
     if not force_refresh and _cache["data"] is not None and (now - _cache["timestamp"] < CACHE_TTL):
@@ -128,6 +158,10 @@ def load_sheets_data(force_refresh: bool = False) -> Dict[str, pd.DataFrame]:
         for col in ("Lig", "Takim", "Ev_Sahibi", "Deplasman", "Sezon", "Son_Sezon", "Ilk_Sezon", "Tarih"):
             if col in df.columns:
                 df[col] = df[col].astype(str).str.strip()
+
+    df_maclar = _normalize_team_columns(df_maclar)
+    df_takim = _normalize_team_columns(df_takim)
+    df_coklu = _normalize_team_columns(df_coklu)
 
     for col in ["Ev_Gol", "Dep_Gol", "Toplam_Gol"]:
         if col in df_maclar.columns:
@@ -252,6 +286,8 @@ def _venue_summary(m_cur: pd.DataFrame, team: str, venue: str) -> Dict[str, Any]
 
 
 def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) -> Dict[str, Any]:
+    ev = canonical_team_name(ev)
+    dep = canonical_team_name(dep)
     data = load_sheets_data(force_refresh=refresh)
     df_maclar = data["maclar"]
     df_takim = data["takim_latest"]
@@ -477,8 +513,8 @@ def analiz_get(
     dep: str = Query(""),
 ):
     lig = lig.strip()
-    ev = ev.strip()
-    dep = dep.strip()
+    ev = canonical_team_name(ev)
+    dep = canonical_team_name(dep)
     if not lig or not ev or not dep:
         return HTMLResponse(INDEX_HTML.replace("<!--ERROR-->", '<div class="error">Lütfen lig ve iki takım seçin.</div>'), status_code=400)
     if ev == dep:
