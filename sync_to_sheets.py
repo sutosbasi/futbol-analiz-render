@@ -16,12 +16,26 @@ REFRESH_URL = os.getenv(
 )
 DEFAULT_SEZON = os.getenv("SEZON_ADI", "2026-2027")
 
+# Henuz baslamamis / oynanmamis durum etiketleri (API'nin 0-0 dondugu kayitlari elemek icin)
+UNPLAYED_STATUSES = {
+    "ns",
+    "scheduled",
+    "upcoming",
+    "not_started",
+    "not started",
+    "fixture",
+    "postponed",
+    "cancelled",
+    "canceled",
+    "tbd",
+}
+
 LEAGUES = [
     {"lig": "Süper Lig", "sezon": "2026-2027", "league_id": "8y39mp1h6jmojxg"},
     {"lig": "Premier Lig", "sezon": "2026-2027", "league_id": "jednm9whz0ryox8"},
     {"lig": "Bundesliga", "sezon": "2026-2027", "league_id": "gy0or5jhg6qwzv3"},
     {"lig": "La liga", "sezon": "2026-2027", "league_id": "vl7oqdehlyr510j"},
-    {"lig": "Seri A", "sezon": "2026-2027", "league_id": "4zp5rzghp5q82w1"},
+    {"lig": "Serie A", "sezon": "2026-2027", "league_id": "4zp5rzghp5q82w1"},
 ]
 
 TEAM_ALIASES = {
@@ -86,7 +100,37 @@ def post_json(url: str, payload: dict) -> dict:
             raise RuntimeError(f"Webhook JSON degil (HTTP {resp.status}): {raw[:300]}")
 
 
-def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
+def is_fixture_finished(fx: dict, now_ts: int) -> bool:
+    hg = fx.get("homeScore")
+    ag = fx.get("awayScore")
+    if hg in (None, "") or ag in (None, ""):
+        return False
+
+    status = str(
+        fx.get("status")
+        or fx.get("state")
+        or fx.get("matchStatus")
+        or ""
+    ).strip().lower()
+    if status in UNPLAYED_STATUSES:
+        return False
+
+    if fx.get("isFinished") is False or fx.get("played") is False:
+        return False
+
+    kickoff = fx.get("kickoff")
+    if kickoff:
+        try:
+            # Mac baslangicindan itibaren en az 90 dk gecmeden gelen 0-0 degerleri atla
+            if int(kickoff) + 5400 > now_ts and int(hg) == 0 and int(ag) == 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    return True
+
+
+def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
     lig_adi = str(cfg.get("lig") or "").strip()
     sezon_adi = str(cfg.get("sezon") or DEFAULT_SEZON).strip()
     league_id = str(cfg.get("league_id") or "").strip()
@@ -102,24 +146,27 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
         "Ev_Gol", "Dep_Gol", "Sonuc", "Toplam_Gol", "KG_Var_Yok",
     ]
     maclar_rows = []
+    skipped_upcoming = 0
+
     for fx in fixtures:
         if not isinstance(fx, dict):
             continue
-        hg = fx.get("homeScore")
-        ag = fx.get("awayScore")
-        if hg in (None, "") or ag in (None, ""):
+        if not is_fixture_finished(fx, now_ts):
+            skipped_upcoming += 1
             continue
+
         ev = canon(team_names.get(str(fx.get("homeTeamId", "")), fx.get("homeTeamId", "")))
         dep = canon(team_names.get(str(fx.get("awayTeamId", "")), fx.get("awayTeamId", "")))
         if not ev or not dep:
             continue
+
         kickoff = fx.get("kickoff")
         tarih = (
             datetime.fromtimestamp(int(kickoff), tz=timezone.utc).strftime("%Y-%m-%d")
             if kickoff
             else ""
         )
-        hg_i, ag_i = int(hg), int(ag)
+        hg_i, ag_i = int(fx.get("homeScore")), int(fx.get("awayScore"))
         sonuc = "1" if hg_i > ag_i else ("2" if ag_i > hg_i else "0")
         kg = "Var" if (hg_i > 0 and ag_i > 0) else "Yok"
         maclar_rows.append([
@@ -134,7 +181,7 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
     ]
     ga_map = {}
     for row in maclar_rows:
-        tarih, sezon_r, lig_r, ev, dep, hg_i, ag_i, sonuc, toplam_gol, kg = row
+        _, _, _, ev, dep, hg_i, ag_i, _, _, _ = row
         ga_map[ev] = ga_map.get(ev, 0) + ag_i
         ga_map[dep] = ga_map.get(dep, 0) + hg_i
 
@@ -159,7 +206,10 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
             ga_map.get(takim, 0), poss, crdy, crdr,
         ])
 
-    print(f"[{lig_adi} / {sezon_adi}] Hazir: {len(maclar_rows)} mac, {len(takim_rows)} takim.")
+    print(
+        f"[{lig_adi} / {sezon_adi}] Hazir: {len(maclar_rows)} mac "
+        f"(atlanan gelecek/oynanmamis: {skipped_upcoming}), {len(takim_rows)} takim."
+    )
 
     if WEBHOOK_URL:
         res = post_json(
@@ -188,12 +238,13 @@ def main():
         "Keeper_GA", "Poss", "CrdY", "CrdR",
     ]
 
+    now_ts = int(datetime.now(timezone.utc).timestamp())
     all_maclar = []
     all_takim = []
 
     for cfg in LEAGUES:
         try:
-            m_rows, t_rows = sync_league(cfg)
+            m_rows, t_rows = sync_league(cfg, now_ts)
             all_maclar.extend(m_rows)
             all_takim.extend(t_rows)
         except Exception as exc:
