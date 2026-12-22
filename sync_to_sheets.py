@@ -83,7 +83,7 @@ def main():
             continue
         hg = fx.get("homeScore")
         ag = fx.get("awayScore")
-        if hg is None or ag is None:
+        if hg in (None, "") or ag in (None, ""):
             continue
         ev = canon(team_names.get(str(fx.get("homeTeamId", "")), fx.get("homeTeamId", "")))
         dep = canon(team_names.get(str(fx.get("awayTeamId", "")), fx.get("awayTeamId", "")))
@@ -138,6 +138,8 @@ def main():
         res = post_json(
             WEBHOOK_URL,
             {
+                "lig": LIG_ADI,
+                "sezon": SEZON_ADI,
                 "maclar_headers": maclar_headers,
                 "maclar_rows": maclar_rows,
                 "takim_headers": takim_headers,
