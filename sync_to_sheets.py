@@ -1,20 +1,28 @@
 import os
 import json
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 import pandas as pd
 
-DETAIL_URL = os.getenv(
-    "MATCHFOLLOW_DETAIL_URL",
-    "https://matchfollow-api.web.app/v1/getLeagueDetail?d=%7B%22leagueId%22%3A%228y39mp1h6jmojxg%22%7D",
+BASE_DETAIL_URL = os.getenv(
+    "MATCHFOLLOW_DETAIL_BASE_URL",
+    "https://matchfollow-api.web.app/v1/getLeagueDetail?d=",
 )
 WEBHOOK_URL = os.getenv("SHEETS_WEBHOOK_URL", "").strip()
 REFRESH_URL = os.getenv(
     "RENDER_REFRESH_URL",
     "https://futbol-analiz-render.onrender.com/api/meta?refresh=true",
 )
-LIG_ADI = os.getenv("LIG_ADI", "Süper Lig")
-SEZON_ADI = os.getenv("SEZON_ADI", "2026-2027")
+DEFAULT_SEZON = os.getenv("SEZON_ADI", "2026-2027")
+
+LEAGUES = [
+    {"lig": "Süper Lig", "sezon": "2026-2027", "league_id": "8y39mp1h6jmojxg"},
+    {"lig": "Premier Lig", "sezon": "2026-2027", "league_id": "jednm9whz0ryox8"},
+    {"lig": "Bundesliga", "sezon": "2026-2027", "league_id": "gy0or5jhg6qwzv3"},
+    {"lig": "La liga", "sezon": "2026-2027", "league_id": "vl7oqdehlyr510j"},
+    {"lig": "Seri A", "sezon": "2026-2027", "league_id": "4zp5rzghp5q82w1"},
+]
 
 TEAM_ALIASES = {
     "gaziantep": "Gaziantep FK",
@@ -51,6 +59,11 @@ def canon(name: object) -> str:
     return TEAM_ALIASES.get(" ".join(raw.lower().split()), raw)
 
 
+def build_detail_url(league_id: str) -> str:
+    payload = json.dumps({"leagueId": league_id}, separators=(",", ":"))
+    return f"{BASE_DETAIL_URL}{urllib.parse.quote(payload)}"
+
+
 def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -66,11 +79,19 @@ def post_json(url: str, payload: dict) -> dict:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=45) as resp:
-        return json.loads(resp.read().decode("utf-8", "ignore"))
+        raw = resp.read().decode("utf-8", "ignore")
+        try:
+            return json.loads(raw)
+        except Exception:
+            raise RuntimeError(f"Webhook JSON degil (HTTP {resp.status}): {raw[:300]}")
 
 
-def main():
-    detail = fetch_json(DETAIL_URL).get("result", {})
+def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
+    lig_adi = str(cfg.get("lig") or "").strip()
+    sezon_adi = str(cfg.get("sezon") or DEFAULT_SEZON).strip()
+    league_id = str(cfg.get("league_id") or "").strip()
+
+    detail = fetch_json(build_detail_url(league_id)).get("result", {})
     team_names = detail.get("teamNames") or {}
     fixtures = detail.get("fixtures") or []
     team_stats = detail.get("teamStats") or []
@@ -96,7 +117,7 @@ def main():
             else ""
         )
         hg_i, ag_i = int(hg), int(ag)
-        maclar_rows.append([LIG_ADI, SEZON_ADI, tarih, ev, dep, hg_i, ag_i, hg_i + ag_i])
+        maclar_rows.append([lig_adi, sezon_adi, tarih, ev, dep, hg_i, ag_i, hg_i + ag_i])
 
     # 2. Takim_Istatistikleri satirlari
     takim_headers = [
@@ -126,27 +147,50 @@ def main():
         crdy = int(item.get("yellowCards") or 0)
         crdr = int(item.get("redCards") or 0)
         takim_rows.append([
-            LIG_ADI, takim, SEZON_ADI, mp, gls, ast, sh, sot,
+            lig_adi, takim, sezon_adi, mp, gls, ast, sh, sot,
             ga_map.get(takim, 0), poss, crdy, crdr,
         ])
 
-    pd.DataFrame(maclar_rows, columns=maclar_headers).to_csv("maclar_sync.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(takim_rows, columns=takim_headers).to_csv("takim_ist_sync.csv", index=False, encoding="utf-8-sig")
-    print(f"Hazir: {len(maclar_rows)} mac, {len(takim_rows)} takim.")
+    print(f"[{lig_adi} / {sezon_adi}] Hazir: {len(maclar_rows)} mac, {len(takim_rows)} takim.")
 
     if WEBHOOK_URL:
         res = post_json(
             WEBHOOK_URL,
             {
-                "lig": LIG_ADI,
-                "sezon": SEZON_ADI,
+                "lig": lig_adi,
+                "sezon": sezon_adi,
                 "maclar_headers": maclar_headers,
                 "maclar_rows": maclar_rows,
                 "takim_headers": takim_headers,
                 "takim_rows": takim_rows,
             },
         )
-        print("Sheets webhook yaniti:", res)
+        print(f"[{lig_adi}] Sheets webhook yaniti:", res)
+
+    return maclar_rows, takim_rows
+
+
+def main():
+    maclar_headers = ["Lig", "Sezon", "Tarih", "Ev_Sahibi", "Deplasman", "Ev_Gol", "Dep_Gol", "Toplam_Gol"]
+    takim_headers = [
+        "Lig", "Takim", "Sezon", "MP", "Gls", "Ast", "Sh", "SoT",
+        "Keeper_GA", "Poss", "CrdY", "CrdR",
+    ]
+
+    all_maclar = []
+    all_takim = []
+
+    for cfg in LEAGUES:
+        try:
+            m_rows, t_rows = sync_league(cfg)
+            all_maclar.extend(m_rows)
+            all_takim.extend(t_rows)
+        except Exception as exc:
+            print(f"[{cfg.get('lig')}] HATA:", exc)
+
+    pd.DataFrame(all_maclar, columns=maclar_headers).to_csv("maclar_sync.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(all_takim, columns=takim_headers).to_csv("takim_ist_sync.csv", index=False, encoding="utf-8-sig")
+    print(f"Toplam hazir: {len(all_maclar)} mac, {len(all_takim)} takim.")
 
     if REFRESH_URL:
         try:
