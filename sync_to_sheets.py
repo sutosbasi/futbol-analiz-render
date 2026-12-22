@@ -96,8 +96,11 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
     fixtures = detail.get("fixtures") or []
     team_stats = detail.get("teamStats") or []
 
-    # 1. Maclar satirlari (yalnizca oynanmis / skoru olan maclar)
-    maclar_headers = ["Lig", "Sezon", "Tarih", "Ev_Sahibi", "Deplasman", "Ev_Gol", "Dep_Gol", "Toplam_Gol"]
+    # 1. Maclar satirlari (E-Tablolar 10 sutun duzenine uyumlu)
+    maclar_headers = [
+        "Tarih", "Sezon", "Lig", "Ev_Sahibi", "Deplasman",
+        "Ev_Gol", "Dep_Gol", "Sonuc", "Toplam_Gol", "KG_Var_Yok",
+    ]
     maclar_rows = []
     for fx in fixtures:
         if not isinstance(fx, dict):
@@ -117,7 +120,12 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
             else ""
         )
         hg_i, ag_i = int(hg), int(ag)
-        maclar_rows.append([lig_adi, sezon_adi, tarih, ev, dep, hg_i, ag_i, hg_i + ag_i])
+        sonuc = "1" if hg_i > ag_i else ("2" if ag_i > hg_i else "0")
+        kg = "Var" if (hg_i > 0 and ag_i > 0) else "Yok"
+        maclar_rows.append([
+            tarih, sezon_adi, lig_adi, ev, dep,
+            hg_i, ag_i, sonuc, hg_i + ag_i, kg,
+        ])
 
     # 2. Takim_Istatistikleri satirlari
     takim_headers = [
@@ -126,7 +134,7 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
     ]
     ga_map = {}
     for row in maclar_rows:
-        _, _, _, ev, dep, hg_i, ag_i, _ = row
+        tarih, sezon_r, lig_r, ev, dep, hg_i, ag_i, sonuc, toplam_gol, kg = row
         ga_map[ev] = ga_map.get(ev, 0) + ag_i
         ga_map[dep] = ga_map.get(dep, 0) + hg_i
 
@@ -171,7 +179,10 @@ def sync_league(cfg: dict) -> tuple[list[list], list[list]]:
 
 
 def main():
-    maclar_headers = ["Lig", "Sezon", "Tarih", "Ev_Sahibi", "Deplasman", "Ev_Gol", "Dep_Gol", "Toplam_Gol"]
+    maclar_headers = [
+        "Tarih", "Sezon", "Lig", "Ev_Sahibi", "Deplasman",
+        "Ev_Gol", "Dep_Gol", "Sonuc", "Toplam_Gol", "KG_Var_Yok",
+    ]
     takim_headers = [
         "Lig", "Takim", "Sezon", "MP", "Gls", "Ast", "Sh", "SoT",
         "Keeper_GA", "Poss", "CrdY", "CrdR",
