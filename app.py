@@ -41,11 +41,6 @@ COKLU_SEZON_CSV_URL = os.getenv(
     "COKLU_SEZON_CSV_URL",
     f"{PUB_BASE_URL}?gid={GID_COKLU_SEZON}&single=true&output=csv" if GID_COKLU_SEZON else "",
 )
-GID_EK_IST = os.getenv("GID_EK_IST", "1116316591")
-EK_IST_CSV_URL = os.getenv(
-    "EK_IST_CSV_URL",
-    f"{PUB_BASE_URL}?gid={GID_EK_IST}&single=true&output=csv" if GID_EK_IST else "",
-)
 CACHE_TTL = int(os.getenv("CACHE_TTL_SECONDS", "600"))
 _cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 
@@ -108,8 +103,25 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 TEAM_ALIASES: Dict[str, str] = {
     "gaziantep": "Gaziantep FK",
     "gaziantep fk": "Gaziantep FK",
+    "gaziantep futbol kulübü": "Gaziantep FK",
     "gaziantep bb": "Gaziantep FK",
     "gaziantepspor": "Gaziantep FK",
+    "besiktas jk": "Beşiktaş",
+    "beşiktaş jk": "Beşiktaş",
+    "fenerbahce": "Fenerbahçe",
+    "fenerbahçe spor kulübü": "Fenerbahçe",
+    "amedspor": "Amed Sportif Faaliyetler",
+    "kasimpasa": "Kasımpaşa",
+    "kasımpaşa sk": "Kasımpaşa",
+    "istanbul basaksehir": "İstanbul Başakşehir FK",
+    "caykur rizespor": "Çaykur Rizespor",
+    "corum fk": "Çorum FK",
+    "erzurumspor fk": "Erzurumspor FK",
+    "kocaelispor": "Kocaelispor",
+    "goztepe": "Göztepe",
+    "genclerbirligi": "Gençlerbirliği",
+    "genclerbirligi s.k.": "Gençlerbirliği",
+    "eyupspor": "Eyüpspor",
 }
 
 
