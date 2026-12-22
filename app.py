@@ -391,6 +391,17 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
         tahmin_sonuc = "Beraberlik (MS 0)"
         guven = ber_o
 
+    def _has_played_score(row: Any) -> bool:
+        ev_raw = "" if row.get("Ev_Gol") is None else str(row.get("Ev_Gol")).strip()
+        dep_raw = "" if row.get("Dep_Gol") is None else str(row.get("Dep_Gol")).strip()
+        if not ev_raw or not dep_raw:
+            return False
+        if ev_raw.lower() in ("nan", "none", "-", "—") or dep_raw.lower() in ("nan", "none", "-", "—"):
+            return False
+        ev_num = pd.to_numeric(ev_raw.replace(",", "."), errors="coerce")
+        dep_num = pd.to_numeric(dep_raw.replace(",", "."), errors="coerce")
+        return not (pd.isna(ev_num) or pd.isna(dep_num))
+
     ev_g = ber_g = dep_g = 0
     h2h_list: List[Dict[str, Any]] = []
     if not m_lig.empty and "Ev_Sahibi" in m_lig.columns and "Deplasman" in m_lig.columns:
@@ -400,6 +411,8 @@ def _build_analysis_payload(lig: str, ev: str, dep: str, refresh: bool = False) 
         ].iloc[::-1]
 
         for _, r in h2h_df.iterrows():
+            if not _has_played_score(r):
+                continue
             h_team = str(r.get("Ev_Sahibi", ""))
             a_team = str(r.get("Deplasman", ""))
             hg = _safe_int(r.get("Ev_Gol", 0))
