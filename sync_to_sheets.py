@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -71,6 +72,42 @@ def canon(name: object) -> str:
     if not raw or raw.lower() == "nan":
         return ""
     return TEAM_ALIASES.get(" ".join(raw.lower().split()), raw)
+
+
+def normalize_possession(item: dict) -> float | str:
+    # passAccuracy bilincli olarak fallback alinmaz; aksi halde Poss yerine pas isabeti gelir.
+    raw = None
+    for key in ("possession", "poss", "possessionPct", "possession_pct"):
+        if key in item and item.get(key) not in (None, ""):
+            raw = item.get(key)
+            break
+
+    if raw is None:
+        return ""
+
+    text = str(raw).replace("%", "").replace(",", ".").strip()
+    if not text:
+        return ""
+
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return ""
+
+    if math.isnan(val) or math.isinf(val):
+        return ""
+
+    # 0-1 arasi oran geldiyse (or. 0.584) yuzde puanina cevir
+    if 0.0 < val <= 1.0:
+        val *= 100.0
+    # 100 uzerinde sisik deger varsa (or. 8600) olcegini duzelt
+    elif val > 100.0 and val / 100.0 <= 100.0:
+        val /= 100.0
+
+    if not (0.0 <= val <= 100.0):
+        return ""
+
+    return round(val, 2)
 
 
 def build_detail_url(league_id: str) -> str:
@@ -186,6 +223,7 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
         ga_map[dep] = ga_map.get(dep, 0) + hg_i
 
     takim_rows = []
+    poss_values = []
     for item in team_stats:
         if not isinstance(item, dict):
             continue
@@ -198,7 +236,9 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
         ast = int(item.get("assists") or 0)
         sh = int(item.get("shots") or 0)
         sot = int(item.get("shotsOnTarget") or 0)
-        poss = item.get("possession") or item.get("passAccuracy") or ""
+        poss = normalize_possession(item)
+        if isinstance(poss, float):
+            poss_values.append(poss)
         crdy = int(item.get("yellowCards") or 0)
         crdr = int(item.get("redCards") or 0)
         takim_rows.append([
@@ -206,9 +246,14 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
             ga_map.get(takim, 0), poss, crdy, crdr,
         ])
 
+    avg_poss = round(sum(poss_values) / len(poss_values), 2) if poss_values else None
+    poss_note = f", avg_poss={avg_poss}" if avg_poss is not None else ", avg_poss=bos"
+    if avg_poss is not None and not (45.0 <= avg_poss <= 55.0):
+        poss_note += " (UYARI: 50 civarinda degil)"
+
     print(
         f"[{lig_adi} / {sezon_adi}] Hazir: {len(maclar_rows)} mac "
-        f"(atlanan gelecek/oynanmamis: {skipped_upcoming}), {len(takim_rows)} takim."
+        f"(atlanan gelecek/oynanmamis: {skipped_upcoming}), {len(takim_rows)} takim{poss_note}."
     )
 
     if WEBHOOK_URL:
