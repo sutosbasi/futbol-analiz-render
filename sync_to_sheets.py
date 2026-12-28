@@ -20,6 +20,7 @@ REFRESH_URL = os.getenv(
     "https://futbol-analiz-render.onrender.com/api/meta?refresh=true",
 )
 DEFAULT_SEZON = os.getenv("SEZON_ADI", "2026-2027")
+POSS_OUTPUT_MODE = os.getenv("POSS_OUTPUT_MODE", "ratio").strip().lower()  # "ratio" | "percent"
 
 # Henuz baslamamis / oynanmamis durum etiketleri (API'nin 0-0 dondugu kayitlari elemek icin)
 UNPLAYED_STATUSES = {
@@ -79,7 +80,7 @@ def canon(name: object) -> str:
     return TEAM_ALIASES.get(" ".join(raw.lower().split()), raw)
 
 
-def parse_percent_0_100(raw: object) -> float | None:
+def parse_possession_value(raw: object) -> float | None:
     if raw is None or raw == "":
         return None
     text = str(raw).replace("%", "").replace(",", ".").strip()
@@ -91,22 +92,27 @@ def parse_percent_0_100(raw: object) -> float | None:
         return None
     if math.isnan(val) or math.isinf(val):
         return None
-    # 0-1 arasi oran geldiyse (or. 0.584) yuzde puanina cevir
-    if 0.0 < val <= 1.0:
-        val *= 100.0
-    # 100 uzerinde sisik deger varsa (or. 8600) olcegini duzelt
-    elif val > 100.0 and val / 100.0 <= 100.0:
-        val /= 100.0
-    if not (0.0 <= val <= 100.0):
+
+    # API'den 6140 / 8600 gibi kaymis deger gelirse once 0-100 bandina cek
+    while val > 100.0:
+        val /= 10.0
+
+    # 0-1 arasi oran geldiyse (or. 0.614) yuzde puanina (61.4) esitle
+    pct = val * 100.0 if (0.0 < val <= 1.0) else val
+    if not (0.0 <= pct <= 100.0):
         return None
-    return round(val, 2)
+
+    pct = round(pct, 2)
+    if POSS_OUTPUT_MODE == "percent":
+        return pct
+    return round(pct / 100.0, 4)
 
 
 def normalize_possession(item: dict) -> float | str:
     # passAccuracy bilincli olarak fallback alinmaz; aksi halde Poss yerine pas isabeti gelir.
     for key in ("possession", "poss", "possessionPct", "possession_pct"):
         if key in item and item.get(key) not in (None, ""):
-            parsed = parse_percent_0_100(item.get(key))
+            parsed = parse_possession_value(item.get(key))
             if parsed is not None:
                 return parsed
     return ""
@@ -151,7 +157,7 @@ def fetch_possession_map(league_id: str) -> tuple[dict[str, float], dict[str, fl
         for entry in cat.get("entries") or []:
             if not isinstance(entry, dict):
                 continue
-            parsed = parse_percent_0_100(entry.get("value"))
+            parsed = parse_possession_value(entry.get("value"))
             if parsed is None:
                 continue
             tid = str(entry.get("teamId") or entry.get("id") or "").strip()
@@ -273,7 +279,6 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
 
     takim_rows = []
     poss_values = []
-    matched_ids = set()
 
     for item in team_stats:
         if not isinstance(item, dict):
@@ -291,7 +296,6 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
         poss: float | str = ""
         if tid and tid in poss_by_id:
             poss = poss_by_id[tid]
-            matched_ids.add(tid)
         elif takim in poss_by_name:
             poss = poss_by_name[takim]
         else:
@@ -307,13 +311,21 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
             ga_map.get(takim, 0), poss, crdy, crdr,
         ])
 
-    avg_poss = round(sum(poss_values) / len(poss_values), 2) if poss_values else None
+    avg_poss_pct = (
+        round(
+            sum(v * 100.0 if POSS_OUTPUT_MODE == "ratio" else v for v in poss_values)
+            / len(poss_values),
+            2,
+        )
+        if poss_values
+        else None
+    )
     poss_note = (
-        f", avg_poss={avg_poss} ({len(poss_values)}/{len(takim_rows)} takim)"
-        if avg_poss is not None
+        f", avg_poss={avg_poss_pct}% ({len(poss_values)}/{len(takim_rows)} takim)"
+        if avg_poss_pct is not None
         else ", avg_poss=bos"
     )
-    if avg_poss is not None and not (45.0 <= avg_poss <= 55.0):
+    if avg_poss_pct is not None and not (45.0 <= avg_poss_pct <= 55.0):
         poss_note += " (UYARI: 50 civarinda degil)"
 
     print(
