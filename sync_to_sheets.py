@@ -10,6 +10,10 @@ BASE_DETAIL_URL = os.getenv(
     "MATCHFOLLOW_DETAIL_BASE_URL",
     "https://matchfollow-api.web.app/v1/getLeagueDetail?d=",
 )
+BASE_STATS_URL = os.getenv(
+    "MATCHFOLLOW_STATS_BASE_URL",
+    "https://matchfollow-api.web.app/v1/getLeagueStats?d=",
+)
 WEBHOOK_URL = os.getenv("SHEETS_WEBHOOK_URL", "").strip()
 REFRESH_URL = os.getenv(
     "RENDER_REFRESH_URL",
@@ -45,6 +49,7 @@ TEAM_ALIASES = {
     "gaziantep futbol kulübü": "Gaziantep FK",
     "gaziantep bb": "Gaziantep FK",
     "gaziantepspor": "Gaziantep FK",
+    "besiktas": "Beşiktaş",
     "besiktas jk": "Beşiktaş",
     "beşiktaş jk": "Beşiktaş",
     "fenerbahce": "Fenerbahçe",
@@ -74,40 +79,37 @@ def canon(name: object) -> str:
     return TEAM_ALIASES.get(" ".join(raw.lower().split()), raw)
 
 
-def normalize_possession(item: dict) -> float | str:
-    # passAccuracy bilincli olarak fallback alinmaz; aksi halde Poss yerine pas isabeti gelir.
-    raw = None
-    for key in ("possession", "poss", "possessionPct", "possession_pct"):
-        if key in item and item.get(key) not in (None, ""):
-            raw = item.get(key)
-            break
-
-    if raw is None:
-        return ""
-
+def parse_percent_0_100(raw: object) -> float | None:
+    if raw is None or raw == "":
+        return None
     text = str(raw).replace("%", "").replace(",", ".").strip()
     if not text:
-        return ""
-
+        return None
     try:
         val = float(text)
     except (TypeError, ValueError):
-        return ""
-
+        return None
     if math.isnan(val) or math.isinf(val):
-        return ""
-
+        return None
     # 0-1 arasi oran geldiyse (or. 0.584) yuzde puanina cevir
     if 0.0 < val <= 1.0:
         val *= 100.0
     # 100 uzerinde sisik deger varsa (or. 8600) olcegini duzelt
     elif val > 100.0 and val / 100.0 <= 100.0:
         val /= 100.0
-
     if not (0.0 <= val <= 100.0):
-        return ""
-
+        return None
     return round(val, 2)
+
+
+def normalize_possession(item: dict) -> float | str:
+    # passAccuracy bilincli olarak fallback alinmaz; aksi halde Poss yerine pas isabeti gelir.
+    for key in ("possession", "poss", "possessionPct", "possession_pct"):
+        if key in item and item.get(key) not in (None, ""):
+            parsed = parse_percent_0_100(item.get(key))
+            if parsed is not None:
+                return parsed
+    return ""
 
 
 def build_detail_url(league_id: str) -> str:
@@ -115,10 +117,51 @@ def build_detail_url(league_id: str) -> str:
     return f"{BASE_DETAIL_URL}{urllib.parse.quote(payload)}"
 
 
+def build_stats_url(league_id: str, category: str = "possession", scope: str = "team") -> str:
+    payload = json.dumps(
+        {
+            "category": category,
+            "leagueId": league_id,
+            "position": None,
+            "scope": scope,
+        },
+        separators=(",", ":"),
+    )
+    return f"{BASE_STATS_URL}{urllib.parse.quote(payload)}"
+
+
 def fetch_json(url: str) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8", "ignore"))
+
+
+def fetch_possession_map(league_id: str) -> tuple[dict[str, float], dict[str, float]]:
+    data = fetch_json(build_stats_url(league_id, category="possession", scope="team")).get("result") or {}
+    categories = data.get("categories") or []
+
+    by_id: dict[str, float] = {}
+    by_name: dict[str, float] = {}
+
+    for cat in categories:
+        if not isinstance(cat, dict):
+            continue
+        if cat.get("key") not in ("possession", None):
+            continue
+        for entry in cat.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            parsed = parse_percent_0_100(entry.get("value"))
+            if parsed is None:
+                continue
+            tid = str(entry.get("teamId") or entry.get("id") or "").strip()
+            tname = canon(entry.get("teamName") or entry.get("name") or "")
+            if tid:
+                by_id[tid] = parsed
+            if tname:
+                by_name[tname] = parsed
+
+    return by_id, by_name
 
 
 def post_json(url: str, payload: dict) -> dict:
@@ -177,6 +220,12 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
     fixtures = detail.get("fixtures") or []
     team_stats = detail.get("teamStats") or []
 
+    poss_by_id, poss_by_name = {}, {}
+    try:
+        poss_by_id, poss_by_name = fetch_possession_map(league_id)
+    except Exception as exc:
+        print(f"[{lig_adi}] Possession stats uyarisi:", exc)
+
     # 1. Maclar satirlari (E-Tablolar 10 sutun duzenine uyumlu)
     maclar_headers = [
         "Tarih", "Sezon", "Lig", "Ev_Sahibi", "Deplasman",
@@ -224,6 +273,8 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
 
     takim_rows = []
     poss_values = []
+    matched_ids = set()
+
     for item in team_stats:
         if not isinstance(item, dict):
             continue
@@ -236,9 +287,19 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
         ast = int(item.get("assists") or 0)
         sh = int(item.get("shots") or 0)
         sot = int(item.get("shotsOnTarget") or 0)
-        poss = normalize_possession(item)
+
+        poss: float | str = ""
+        if tid and tid in poss_by_id:
+            poss = poss_by_id[tid]
+            matched_ids.add(tid)
+        elif takim in poss_by_name:
+            poss = poss_by_name[takim]
+        else:
+            poss = normalize_possession(item)
+
         if isinstance(poss, float):
             poss_values.append(poss)
+
         crdy = int(item.get("yellowCards") or 0)
         crdr = int(item.get("redCards") or 0)
         takim_rows.append([
@@ -247,7 +308,11 @@ def sync_league(cfg: dict, now_ts: int) -> tuple[list[list], list[list]]:
         ])
 
     avg_poss = round(sum(poss_values) / len(poss_values), 2) if poss_values else None
-    poss_note = f", avg_poss={avg_poss}" if avg_poss is not None else ", avg_poss=bos"
+    poss_note = (
+        f", avg_poss={avg_poss} ({len(poss_values)}/{len(takim_rows)} takim)"
+        if avg_poss is not None
+        else ", avg_poss=bos"
+    )
     if avg_poss is not None and not (45.0 <= avg_poss <= 55.0):
         poss_note += " (UYARI: 50 civarinda degil)"
 
